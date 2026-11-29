@@ -5,6 +5,7 @@ import {
   WATER_LEVEL_Y,
 } from '../simulation/trussEngine';
 import { DayNightLightingState } from '../simulation/dayNightCycle';
+import { gorgeHeightAt } from '../simulation/terrain';
 import { createRiverWaterSystem, RiverWaterSystem } from './riverWater';
 
 export interface EnvironmentMaterials {
@@ -23,55 +24,17 @@ export interface GorgeEnvironment {
   update: (elapsed: number, windKmh: number, dayNight: DayNightLightingState) => void;
 }
 
-/**
- * Stratified canyon gorge heightfield with natural stepped cliff ledges,
- * gravelly riverbanks, flat road approach corridors, and distant sunlit alpine mountain ridges.
- */
-function gorgeHeightAt(x: number, z: number): number {
-  const absX = Math.abs(x);
-  const absZ = Math.abs(z);
-
-  let baseH: number;
-  if (absX < 14.5) {
-    baseH = WATER_LEVEL_Y - 1.7 + Math.sin(z * 0.08) * 0.35;
-  } else if (absX < 25.8) {
-    const t = (absX - 14.5) / (25.8 - 14.5);
-    const smooth = t * t * (3 - 2 * t);
-    const ledge = Math.sin(t * Math.PI * 3.0) * 0.44 * (1 - Math.abs(t - 0.5) * 1.4);
-    baseH = (WATER_LEVEL_Y - 1.7) * (1 - smooth) + (-0.35) * smooth + ledge;
-  } else {
-    baseH = -0.35;
-  }
-
-  if (absX >= 23.0 && absZ < 6.4) {
-    return -0.25;
-  }
-
-  const roadClearance = Math.max(0, Math.min(1, (absZ - 6.2) / 13.5));
-  const bankFactor = Math.max(0, Math.min(1, (absX - 19.5) / 18.0));
-
-  const hill1 =
-    (Math.sin(x * 0.042 + 0.65) * Math.cos(z * 0.052) + 0.52) * 5.6 * roadClearance * bankFactor;
-  const hill2 =
-    Math.sin(x * 0.115 - z * 0.085) * 1.65 * roadClearance * Math.min(1, absX / 18);
-  const farRidge =
-    Math.max(0, (absZ - 34) * 0.22) *
-    (0.62 + 0.38 * Math.sin(x * 0.05 + z * 0.035) + 0.2 * Math.cos(x * 0.09));
-
-  return baseH + hill1 + hill2 + farRidge;
-}
-
 function seededRand(seed: number): number {
   const s = Math.sin(seed * 127.1 + 311.7) * 43758.5453123;
   return s - Math.floor(s);
 }
 
 /**
- * Builds a lush, full 3D meadow grass clump composed of 10 varied arched tapered blades
+ * Builds a lush 3D meadow grass clump composed of 7 varied arched tapered blades
  * radiating organically from a thick base, grading from rich emerald roots to sunlit spring-green tips.
  */
 function createGrassTuftGeometry(): THREE.BufferGeometry {
-  const bladeCount = 10;
+  const bladeCount = 7;
   const positions: number[] = [];
   const normals: number[] = [];
   const colors: number[] = [];
@@ -299,11 +262,11 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     depthWrite: false,
     fog: false,
   });
-  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(285, 36, 22), skyMat);
+  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(230, 28, 18), skyMat);
   group.add(skyDome);
 
-  // 2. Sculpted Lush Emerald Meadow Valley Terrain (280m × 240m) — vibrant greens, minimal mossy shoreline rock
-  const terrainGeo = new THREE.PlaneGeometry(280, 240, 136, 92);
+  // 2. Sculpted Lush Emerald Meadow Valley Terrain (210m × 185m) — vibrant greens, streamlined geometry
+  const terrainGeo = new THREE.PlaneGeometry(210, 185, 96, 68);
   terrainGeo.rotateX(-Math.PI / 2);
   const posAttr = terrainGeo.attributes.position;
   const colors = new Float32Array(posAttr.count * 3);
@@ -406,7 +369,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       abutGroup.add(coping);
     }
 
-    const approachLen = 84;
+    const approachLen = 64;
     const approachDeck = new THREE.Mesh(
       new THREE.BoxGeometry(approachLen, 0.46, BRIDGE_WIDTH - 0.5),
       mats.asphalt
@@ -440,9 +403,9 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
   const riverWater = createRiverWaterSystem();
   group.add(riverWater.mesh);
 
-  // 5. Instanced Mossy Riverbank Boulders neatly tucked along the rocky waterline (never straying onto green hills)
+  // 5. Instanced Mossy Riverbank Boulders neatly tucked along the rocky waterline
   const boulderGeo = new THREE.DodecahedronGeometry(1.0, 1);
-  const boulderCount = 62;
+  const boulderCount = 38;
   const boulderInst = new THREE.InstancedMesh(boulderGeo, mats.rock, boulderCount);
   boulderInst.castShadow = true;
   boulderInst.receiveShadow = true;
@@ -452,7 +415,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
   for (let i = 0; i < boulderCount; i++) {
     const side = i % 2 === 0 ? -1 : 1;
     const bx = side * (13.4 + ((i * 2.7) % 2.8));
-    const bz = -78 + ((i * 21.7) % 156);
+    const bz = -68 + ((i * 21.7) % 136);
     const by = gorgeHeightAt(bx, bz);
     const sx = 0.78 + ((i * 3.1) % 1.45);
     const sy = 0.38 + ((i * 2.1) % 0.58);
@@ -473,21 +436,21 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
   boulderInst.computeBoundingSphere();
   group.add(boulderInst);
 
-  // 6. Instanced 5-Tier Fresh Emerald Alpine Spruces on valley ridges (clear of camera sightlines)
+  // 6. Instanced 5-Tier Fresh Emerald Alpine Spruces on valley ridges (trimmed count & clear of camera orbit)
   const pinePositions: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
-  for (let i = 0; i < 92; i++) {
+  for (let i = 0; i < 56; i++) {
     const side = i % 2 === 0 ? -1 : 1;
-    const px = side * (30 + ((i * 13.7) % 66));
+    const px = side * (32 + ((i * 13.7) % 48));
     const zBand = i % 4 < 2 ? -1 : 1;
-    const pz = zBand * (15.5 + ((i * 18.3) % 64));
-    if (px > 22 && pz > 10 && pz < 46) continue;
+    const pz = zBand * (17.0 + ((i * 18.3) % 48));
+    if (px > 20 && pz > 10 && pz < 46) continue;
     const py = gorgeHeightAt(px, pz);
     if (py < -1.0) continue;
     pinePositions.push({
       x: px,
       y: py,
       z: pz,
-      scale: 0.78 + ((i * 0.27) % 0.80),
+      scale: 0.78 + ((i * 0.27) % 0.78),
       rot: (i * 1.7) % (Math.PI * 2),
     });
   }
@@ -553,16 +516,16 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     });
   }
 
-  // 7. Cheerful Broadleaf Leafy Meadow Trees (organic multi-puff emerald & spring-green canopies)
+  // 7. Cheerful Broadleaf Leafy Meadow Trees (optimized count, clear of low camera angles)
   const leafyTrees: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
-  for (let i = 0; i < 56; i++) {
+  for (let i = 0; i < 34; i++) {
     const r1 = seededRand(i * 11 + 3);
     const r2 = seededRand(i * 17 + 9);
     const r3 = seededRand(i * 23 + 5);
     const side = i % 2 === 0 ? -1 : 1;
-    const lx = side * (28.5 + r1 * 58);
+    const lx = side * (31.0 + r1 * 45);
     const zSign = i % 3 === 0 ? 1 : -1;
-    const lz = zSign * (11.5 + r2 * 56);
+    const lz = zSign * (14.5 + r2 * 44);
     if (lx > 20 && lz > 8 && lz < 46) continue;
     const ly = gorgeHeightAt(lx, lz);
     if (ly < -1.2) continue;
@@ -570,7 +533,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       x: lx,
       y: ly,
       z: lz,
-      scale: 0.74 + r3 * 0.68,
+      scale: 0.74 + r3 * 0.64,
       rot: r1 * Math.PI * 2,
     });
   }
@@ -637,22 +600,22 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     group.add(bTrunkInst, bCrownInst);
   }
 
-  // 8. Dense Lush 3D Wind-Swaying Meadow Grass Tufts (~4,600 InstancedMesh 10-blade clumps)
+  // 8. Lush 3D Wind-Swaying Meadow Grass Tufts (~2,150 InstancedMesh 7-blade clumps for smooth FPS)
   const grassWindUniforms = {
     uGrassTime: { value: 0 },
     uGrassWind: { value: 0.18 },
   };
   const grassSpots: Array<{ x: number; y: number; z: number; scale: number; rot: number; tint: number }> = [];
-  for (let i = 0; i < 6800 && grassSpots.length < 4600; i++) {
+  for (let i = 0; i < 3200 && grassSpots.length < 2150; i++) {
     const rx = seededRand(i * 7 + 13);
     const rz = seededRand(i * 13 + 29);
     const rs = seededRand(i * 19 + 41);
     const rt = seededRand(i * 29 + 53);
 
     // Concentrate dense lush carpet on foreground banks, road shoulders & visible sunlit meadows
-    const isNearFocus = i < 3600;
-    const xSpread = isNearFocus ? 60 : 106;
-    const zSpread = isNearFocus ? 52 : 84;
+    const isNearFocus = i < 1650;
+    const xSpread = isNearFocus ? 52 : 82;
+    const zSpread = isNearFocus ? 44 : 68;
     const gx = (rx * 2 - 1) * xSpread;
     const gz = (rz * 2 - 1) * zSpread;
 
@@ -667,7 +630,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       x: gx,
       y: gy,
       z: gz,
-      scale: (isNearFocus ? 0.92 : 1.12) + rs * 0.95,
+      scale: (isNearFocus ? 0.92 : 1.08) + rs * 0.85,
       rot: rt * Math.PI * 2,
       tint: seededRand(i * 31 + 7),
     });
@@ -729,22 +692,22 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     group.add(grassInst);
   }
 
-  // 9. Rich Deep-Green Multi-Lobe Leafy Bushes & Cheerful Meadow Wildflowers
+  // 9. Rich Deep-Green Multi-Lobe Leafy Bushes & Cheerful Meadow Wildflowers (trimmed for FPS)
   const bushSpots: Array<{ x: number; y: number; z: number; scale: number; rot: number; tint: number }> = [];
-  for (let i = 0; i < 280 && bushSpots.length < 165; i++) {
+  for (let i = 0; i < 170 && bushSpots.length < 92; i++) {
     const rx = seededRand(i * 37 + 11);
     const rz = seededRand(i * 43 + 23);
-    const bx = (rx * 2 - 1) * 76;
-    const bz = (rz * 2 - 1) * 58;
-    if (Math.abs(bx) < 18.4) continue;
-    if (Math.abs(bx) >= 22.0 && Math.abs(bz) < 7.4) continue;
+    const bx = (rx * 2 - 1) * 64;
+    const bz = (rz * 2 - 1) * 50;
+    if (Math.abs(bx) < 19.2) continue;
+    if (Math.abs(bx) >= 22.0 && Math.abs(bz) < 7.6) continue;
     const by = gorgeHeightAt(bx, bz);
-    if (by < -3.4) continue;
+    if (by < -3.2) continue;
     bushSpots.push({
       x: bx,
       y: by,
       z: bz,
-      scale: 0.72 + seededRand(i * 53 + 3) * 0.92,
+      scale: 0.72 + seededRand(i * 53 + 3) * 0.86,
       rot: seededRand(i * 59 + 7) * Math.PI * 2,
       tint: seededRand(i * 61 + 17),
     });
@@ -782,7 +745,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     group.add(bushInst);
   }
 
-  const flowerCount = Math.min(720, Math.floor(grassSpots.length / 5));
+  const flowerCount = Math.min(320, Math.floor(grassSpots.length / 6));
   if (flowerCount > 0) {
     const flowerGeo = new THREE.IcosahedronGeometry(0.16, 0);
     const flowerMat = new THREE.MeshStandardMaterial({

@@ -306,8 +306,8 @@ export function createRiverWaterSystem(): RiverWaterSystem {
   const ripplePool = new WaterRipplePool();
   let lastElapsed = 0;
 
-  // High-resolution river surface mesh so 3D Gerstner swells & circular splash waves deform smoothly
-  const geometry = new THREE.PlaneGeometry(54, 240, 64, 160);
+  // Streamlined river surface mesh matching valley depth while preserving smooth 3D Gerstner swells
+  const geometry = new THREE.PlaneGeometry(48, 190, 48, 116);
   geometry.rotateX(-Math.PI / 2);
 
   const rippleArray: THREE.Vector4[] = [];

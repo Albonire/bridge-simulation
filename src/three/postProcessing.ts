@@ -110,12 +110,12 @@ export function createCinematicPostProcessing(
     const renderPass = new RenderPass(scene, camera);
     composer.addPass(renderPass);
 
-    // Light, refined HDR bloom: high threshold so only metallic edge glints, sun disk, lamp bulbs & sparks glow
+    // Light, refined HDR bloom: strict high threshold so painted steel never glares while sun aureole, night lamps & sparks glow cleanly
     bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
-      0.18,
-      0.34,
-      1.04
+      0.14,
+      0.28,
+      1.22
     );
     composer.addPass(bloomPass);
 
@@ -157,10 +157,10 @@ export function createCinematicPostProcessing(
     const boost = Math.max(0, Math.min(0.18, ruptureBoost));
 
     if (bloomPass) {
-      // Tasteful light bloom: crisp metallic glint sheen by day (0.18), refined warm lamp halos at dusk/night (0.25)
-      bloomPass.strength = 0.18 + night * 0.07 + boost;
-      bloomPass.radius = 0.32 + night * 0.10;
-      bloomPass.threshold = 1.05 - night * 0.09;
+      // Refined photographic bloom: zero mirror glare on painted girders by day (threshold 1.22), warm lamp halos at dusk/night
+      bloomPass.strength = 0.14 + night * 0.10 + boost;
+      bloomPass.radius = 0.26 + night * 0.14;
+      bloomPass.threshold = 1.22 - night * 0.22;
     }
     if (finishPass) {
       // Cinematic lens vignette: 0.28 in bright daylight -> 0.40 at dramatic dusk/night

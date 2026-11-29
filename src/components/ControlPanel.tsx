@@ -14,6 +14,7 @@ interface ControlPanelProps {
   stressMap: boolean;
   followTruck: boolean;
   slowMoOnFailure: boolean;
+  inspectMode: boolean;
   audioMuted: boolean;
   status: StructuralStatus;
   onChangeLoadTons: (tons: number) => void;
@@ -26,6 +27,7 @@ interface ControlPanelProps {
   onToggleStressMap: () => void;
   onToggleFollowTruck: () => void;
   onToggleSlowMoOnFailure: () => void;
+  onToggleInspectMode: () => void;
   onToggleAudio: () => void;
   onResetBridge: () => void;
 }
@@ -48,6 +50,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   stressMap,
   followTruck,
   slowMoOnFailure,
+  inspectMode,
   audioMuted,
   status,
   onChangeLoadTons,
@@ -60,6 +63,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onToggleStressMap,
   onToggleFollowTruck,
   onToggleSlowMoOnFailure,
+  onToggleInspectMode,
   onToggleAudio,
   onResetBridge,
 }) => {
@@ -397,6 +401,39 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                 />
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="toggle-inspeccion"
+                className="text-[12px] font-semibold text-[#31404e] cursor-pointer"
+              >
+                Inspección de nodos
+              </label>
+              <button
+                id="toggle-inspeccion"
+                type="button"
+                role="switch"
+                aria-checked={inspectMode}
+                onClick={onToggleInspectMode}
+                className={`relative inline-flex h-6 w-10 sm:h-5 sm:w-9 shrink-0 items-center rounded-[3px] border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1f5b8c] ${
+                  inspectMode
+                    ? 'bg-[#0284c7] border-[#0369a1]'
+                    : 'bg-[#ccd5de] border-[#b2beca]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 sm:h-3.5 sm:w-3.5 rounded-[2px] bg-white shadow-xs transition-transform ${
+                    inspectMode ? 'translate-x-5 sm:translate-x-4.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {inspectMode && (
+              <p className="text-[10.5px] leading-snug font-medium text-[#475569]">
+                Haz clic en cualquier barra o nodo para inspeccionar su tensión y fuerza axial.
+              </p>
+            )}
           </div>
         </div>
       )}

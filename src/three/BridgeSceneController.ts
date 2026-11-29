@@ -57,12 +57,21 @@ import {
   evaluateDayNightCycle,
   normalizeSolarHour,
 } from '../simulation/dayNightCycle';
+import {
+  InspectedElementSnapshot,
+  ScreenAnchorPosition,
+  buildInspectedElementSnapshot,
+  selectClosestNodeForHit,
+  selectDominantMemberForNode,
+} from '../simulation/inspection';
+import { enforceCameraBounds } from '../simulation/terrain';
 
 export interface SceneControlState extends SimulationParams {
   isPlaying: boolean;
   stressMap: boolean;
   followTruck: boolean;
   slowMoOnFailure: boolean;
+  inspectMode: boolean;
   solarHour: number;
   dayNightAuto: boolean;
 }
@@ -181,6 +190,11 @@ const _prevTarget = new THREE.Vector3();
 const _targetDelta = new THREE.Vector3();
 const _exhaustLocal = new THREE.Vector3(2.02, 3.72, -1.28);
 const _exhaustWorld = new THREE.Vector3();
+const _projNode = new THREE.Vector3();
+const _projAnchor = new THREE.Vector3();
+const _inspectNodeMat = new THREE.Matrix4();
+const _inspectNodePos = new THREE.Vector3();
+const _inspectNodeScale = new THREE.Vector3(1, 1, 1);
 
 // Stress map engineering color stops (calibrated for ACES daylight contrast)
 const COLOR_NEUTRAL = new THREE.Color('#95a3b0');
@@ -189,6 +203,8 @@ const COLOR_TENSION_HIGH = new THREE.Color('#05347a');
 const COLOR_COMP_MID = new THREE.Color('#f25c05');
 const COLOR_COMP_HIGH = new THREE.Color('#b81111');
 const COLOR_FAILED = new THREE.Color('#7f0409');
+const COLOR_INSPECT_EMISSIVE = new THREE.Color('#0ea5e9');
+const COLOR_RUPTURE_EMISSIVE = new THREE.Color('#ff5e00');
 const _tmpColor = new THREE.Color();
 
 interface WebGLProbe {
@@ -246,6 +262,8 @@ export class BridgeSceneController {
   private onPositionSync: (pos: number) => void;
   private onSolarHourSync?: (hour: number) => void;
   private onWebGLError?: (message: string | null) => void;
+  private onInspectionChange?: (snapshot: InspectedElementSnapshot | null) => void;
+  private onInspectionAnchorMove?: (anchor: ScreenAnchorPosition) => void;
 
   // Dynamic day-night lighting & night luminaire handles
   private sunLight!: THREE.DirectionalLight;
@@ -271,6 +289,25 @@ export class BridgeSceneController {
   private gorgeEnv!: GorgeEnvironment;
   private audioEngine!: BridgeAudioEngine;
   private debrisSystem!: FailureDebrisSystem;
+
+  // Interactive 3D structural inspection state & dedicated raycast targets
+  private raycaster = new THREE.Raycaster();
+  private pointerNdc = new THREE.Vector2();
+  private inspectableMeshes: THREE.Object3D[] = [];
+  private inspectedMemberId: number | null = null;
+  private inspectedNodeId: number | null = null;
+  private inspectedOtherNodeId: number | null = null;
+  private pointerDownPos = { x: 0, y: 0, timeMs: 0, active: false };
+  private lastHoverRaycastMs = 0;
+  private isHoveringInspectable = false;
+
+  // 3D precision node reticle & inspection mode joint markers
+  private nodeHighlightGroup!: THREE.Group;
+  private nodeHighlightCoreMat!: THREE.MeshBasicMaterial;
+  private nodeHighlightRingMat!: THREE.MeshBasicMaterial;
+  private nodeHighlightOuterRing!: THREE.Mesh;
+  private otherNodeMarker!: THREE.Mesh;
+  private inspectionNodesInstanced!: THREE.InstancedMesh;
 
   // Dynamic wind & structural failure/splash FX pools
   private windInstanced!: THREE.InstancedMesh;
@@ -316,7 +353,9 @@ export class BridgeSceneController {
     onTelemetry: (telemetry: TelemetryUpdate) => void,
     onPositionSync: (pos: number) => void,
     onSolarHourSync?: (hour: number) => void,
-    onWebGLError?: (message: string | null) => void
+    onWebGLError?: (message: string | null) => void,
+    onInspectionChange?: (snapshot: InspectedElementSnapshot | null) => void,
+    onInspectionAnchorMove?: (anchor: ScreenAnchorPosition) => void
   ) {
     this.container = container;
     this.state = { ...initialState };
@@ -324,6 +363,8 @@ export class BridgeSceneController {
     this.onPositionSync = onPositionSync;
     this.onSolarHourSync = onSolarHourSync;
     this.onWebGLError = onWebGLError;
+    this.onInspectionChange = onInspectionChange;
+    this.onInspectionAnchorMove = onInspectionAnchorMove;
 
     const probe = probeWebGL();
     if (!probe.supported) {
@@ -386,21 +427,21 @@ export class BridgeSceneController {
             vec3 col = h >= 0.0
               ? mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.55))
               : mix(horizon * 0.72, ground, pow(clamp(-h, 0.0, 1.0), 0.45));
-            // Subtle high-altitude sky luminance bands for crisp ray-traced metallic flange sheen
-            float highSun = pow(max(dot(d, normalize(vec3(0.45, 0.78, 0.42))), 0.0), 28.0);
-            float oppSky = pow(max(dot(d, normalize(vec3(-0.62, 0.54, -0.56))), 0.0), 10.0);
-            col += vec3(1.15, 1.10, 0.98) * highSun * 0.85;
-            col += vec3(0.55, 0.78, 1.05) * oppSky * 0.35;
+            // Soft diffused outdoor sky radiance (no mirror-like glare spikes on flat beam flanges)
+            float highSun = pow(max(dot(d, normalize(vec3(0.45, 0.78, 0.42))), 0.0), 10.0);
+            float oppSky = pow(max(dot(d, normalize(vec3(-0.62, 0.54, -0.56))), 0.0), 8.0);
+            col += vec3(0.95, 0.92, 0.86) * highSun * 0.36;
+            col += vec3(0.48, 0.70, 0.95) * oppSky * 0.24;
             gl_FragColor = vec4(col, 1.0);
           }
         `,
       });
       const domeMesh = new THREE.Mesh(domeGeo, domeMat);
       envScene.add(domeMesh);
-      const envRT = pmremGenerator.fromScene(envScene, 0.035);
+      const envRT = pmremGenerator.fromScene(envScene, 0.045);
       this.envTex = envRT.texture;
       this.scene.environment = this.envTex;
-      this.scene.environmentIntensity = 0.72;
+      this.scene.environmentIntensity = 0.62;
       domeGeo.dispose();
       domeMat.dispose();
       pmremGenerator.dispose();
@@ -409,16 +450,17 @@ export class BridgeSceneController {
       this.envTex = null;
     }
 
-    // 3. Camera & Touch-Friendly OrbitControls with aspect-aware mobile/desktop framing
-    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 420);
+    // 3. Camera & Touch-Friendly OrbitControls with strict terrain-clearance guard
+    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 340);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.065;
+    this.controls.screenSpacePanning = false; // Keep panning horizontal so target never sinks underground
     this.controls.rotateSpeed = isMobileViewport ? 0.78 : 0.9;
     this.controls.minDistance = 12;
-    this.controls.maxDistance = 115;
+    this.controls.maxDistance = 78;
     this.controls.minPolarAngle = 0.14;
-    this.controls.maxPolarAngle = Math.PI * 0.478; // Prevents camera dipping beneath river surface
+    this.controls.maxPolarAngle = Math.PI * 0.465; // Keeps camera cleanly above horizon & river
     this.controls.touches = {
       ONE: THREE.TOUCH.ROTATE,
       TWO: THREE.TOUCH.DOLLY_PAN,
@@ -429,8 +471,9 @@ export class BridgeSceneController {
     // 4. Studio Outdoor Daylight Rig (Warm key sun + cool/warm Hemisphere + subtle sky rim fill)
     this.setupLighting(isMobileViewport);
 
-    // 5. Build Procedural PBR Materials, Gorge Environment, Detailed Warren Bridge, Truck & FX Pools
+    // 5. Build Procedural PBR Materials, Gorge Environment, Detailed Warren Bridge, Truck, Inspection Rig & FX Pools
     this.buildSceneAssets();
+    this.buildInspectionVisuals();
     this.buildAtmosphericAndFailureFX();
 
     // 5b. HDR Cinematic Post-Processing (light specular/luminaire bloom + subtle optical vignette)
@@ -464,7 +507,9 @@ export class BridgeSceneController {
 
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('orientationchange', this.handleResize);
-    this.renderer.domElement.addEventListener('pointerdown', this.handleFirstGesture, { passive: true });
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown, { passive: true });
+    this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp, { passive: true });
+    this.renderer.domElement.addEventListener('pointermove', this.handlePointerMove, { passive: true });
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
@@ -481,13 +526,13 @@ export class BridgeSceneController {
     this.camera.aspect = aspect;
     if (bucket === 'portrait') {
       this.camera.fov = 56;
-      this.controls.maxDistance = 140;
+      this.controls.maxDistance = 114;
     } else if (bucket === 'compact') {
       this.camera.fov = 44;
-      this.controls.maxDistance = 98;
+      this.controls.maxDistance = 84;
     } else {
       this.camera.fov = 40;
-      this.controls.maxDistance = 88;
+      this.controls.maxDistance = 78;
     }
 
     if (forceFrame || this.lastLayoutBucket !== bucket) {
@@ -507,6 +552,9 @@ export class BridgeSceneController {
 
     this.camera.updateProjectionMatrix();
     this.controls.update();
+    if (enforceCameraBounds(this.camera.position, this.controls.target, 3.5)) {
+      this.camera.lookAt(this.controls.target);
+    }
   }
 
   private setupLighting(isMobileViewport: boolean): void {
@@ -621,46 +669,46 @@ export class BridgeSceneController {
     const contactShadowTex = createContactShadowTexture();
     this.texturesToDispose.push(waterNormal, portalSignTex, bridgeNameplateTex, contactShadowTex);
 
-    // Shared calibrated ray-traced-look MeshPhysicalMaterial PBR set with dual-lobe clearcoat reflections
+    // Shared calibrated industrial PBR set: authentic satin structural steel & epoxy paint (zero mirror glare)
     const graphiteMat = new THREE.MeshPhysicalMaterial({
       color: '#ffffff',
       map: graphiteMaps.map,
       normalMap: graphiteMaps.normalMap,
       normalScale: new THREE.Vector2(1.0, 1.0),
       roughnessMap: graphiteMaps.roughnessMap,
-      roughness: 0.34,
-      metalness: 0.88,
-      clearcoat: 0.32,
-      clearcoatRoughness: 0.24,
-      envMapIntensity: 1.48,
+      roughness: 0.56,
+      metalness: 0.72,
+      clearcoat: 0.06,
+      clearcoatRoughness: 0.55,
+      envMapIntensity: 0.88,
     });
 
     const machinedSteelMat = new THREE.MeshPhysicalMaterial({
-      color: '#dce6f0',
-      roughness: 0.16,
-      metalness: 0.96,
-      clearcoat: 0.45,
-      clearcoatRoughness: 0.14,
-      envMapIntensity: 1.65,
+      color: '#cfdbe6',
+      roughness: 0.30,
+      metalness: 0.86,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.36,
+      envMapIntensity: 1.08,
     });
 
     const bronzeBushingMat = new THREE.MeshPhysicalMaterial({
-      color: '#d89f48',
-      roughness: 0.26,
-      metalness: 0.90,
-      clearcoat: 0.35,
-      clearcoatRoughness: 0.20,
-      envMapIntensity: 1.55,
+      color: '#d29a46',
+      roughness: 0.34,
+      metalness: 0.82,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.38,
+      envMapIntensity: 1.08,
     });
 
-    // Bright galvanized hex bolts catch razor-sharp specular glints against dark machined gusset plates
+    // Galvanized hex bolts catch crisp subtle glints without blinding mirror spikes
     const boltSteelMat = new THREE.MeshPhysicalMaterial({
-      color: '#bcccd9',
-      roughness: 0.18,
-      metalness: 0.95,
-      clearcoat: 0.4,
-      clearcoatRoughness: 0.16,
-      envMapIntensity: 1.65,
+      color: '#b4c5d3',
+      roughness: 0.32,
+      metalness: 0.84,
+      clearcoat: 0.10,
+      clearcoatRoughness: 0.38,
+      envMapIntensity: 1.05,
     });
 
     const tealMat = new THREE.MeshPhysicalMaterial({
@@ -670,11 +718,11 @@ export class BridgeSceneController {
       normalScale: new THREE.Vector2(0.9, 0.9),
       roughnessMap: tealMaps.roughnessMap,
       metalnessMap: tealMaps.metalnessMap,
-      roughness: 0.34,
-      metalness: 0.86,
-      clearcoat: 0.50,
-      clearcoatRoughness: 0.19,
-      envMapIntensity: 1.42,
+      roughness: 0.70,
+      metalness: 0.62,
+      clearcoat: 0.08,
+      clearcoatRoughness: 0.56,
+      envMapIntensity: 0.78,
     });
 
     const yellowPaintMat = new THREE.MeshPhysicalMaterial({
@@ -684,11 +732,11 @@ export class BridgeSceneController {
       normalScale: new THREE.Vector2(0.8, 0.8),
       roughnessMap: yellowMaps.roughnessMap,
       metalnessMap: yellowMaps.metalnessMap,
-      roughness: 0.28,
-      metalness: 0.72,
-      clearcoat: 0.68,
-      clearcoatRoughness: 0.15,
-      envMapIntensity: 1.45,
+      roughness: 0.52,
+      metalness: 0.45,
+      clearcoat: 0.24,
+      clearcoatRoughness: 0.38,
+      envMapIntensity: 0.95,
     });
 
     const hazardMat = new THREE.MeshPhysicalMaterial({
@@ -697,27 +745,27 @@ export class BridgeSceneController {
       normalMap: hazardMaps.normalMap,
       normalScale: new THREE.Vector2(0.75, 0.75),
       roughnessMap: hazardMaps.roughnessMap,
-      roughness: 0.36,
-      metalness: 0.24,
-      clearcoat: 0.35,
-      clearcoatRoughness: 0.24,
+      roughness: 0.48,
+      metalness: 0.18,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.45,
     });
 
     const portalSignMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       map: portalSignTex,
-      roughness: 0.36,
-      metalness: 0.18,
+      roughness: 0.44,
+      metalness: 0.14,
     });
 
     const bridgeNameplateMat = new THREE.MeshPhysicalMaterial({
       color: '#ffffff',
       map: bridgeNameplateTex,
-      roughness: 0.30,
-      metalness: 0.66,
-      clearcoat: 0.45,
-      clearcoatRoughness: 0.18,
-      envMapIntensity: 1.45,
+      roughness: 0.44,
+      metalness: 0.52,
+      clearcoat: 0.14,
+      clearcoatRoughness: 0.42,
+      envMapIntensity: 0.92,
     });
 
     const lampLensMat = new THREE.MeshStandardMaterial({
@@ -907,16 +955,16 @@ export class BridgeSceneController {
       switch (cat) {
         case 'bottom_chord':
         case 'top_chord':
-          return { maps: vermilionMaps, color: '#EC481C', metal: 0.86, rough: 0.34, clearcoat: 0.56 };
+          return { maps: vermilionMaps, color: '#EC481C', metal: 0.64, rough: 0.68, clearcoat: 0.08 };
         case 'diagonal':
-          return { maps: cobaltMaps, color: '#166CC2', metal: 0.86, rough: 0.32, clearcoat: 0.54 };
+          return { maps: cobaltMaps, color: '#166CC2', metal: 0.64, rough: 0.68, clearcoat: 0.08 };
         case 'upper_bracing':
         case 'lower_bracing':
         case 'top_strut':
         case 'portal_strut':
-          return { maps: tealMaps, color: '#109A8E', metal: 0.85, rough: 0.34, clearcoat: 0.48 };
+          return { maps: tealMaps, color: '#109A8E', metal: 0.62, rough: 0.72, clearcoat: 0.06 };
         case 'floor_beam':
-          return { maps: graphiteMaps, color: '#313d48', metal: 0.84, rough: 0.36, clearcoat: 0.30 };
+          return { maps: graphiteMaps, color: '#313d48', metal: 0.70, rough: 0.58, clearcoat: 0.05 };
       }
     };
 
@@ -935,8 +983,8 @@ export class BridgeSceneController {
         roughness: style.rough,
         metalness: style.metal,
         clearcoat: style.clearcoat,
-        clearcoatRoughness: 0.18,
-        envMapIntensity: 1.46,
+        clearcoatRoughness: 0.58,
+        envMapIntensity: 0.80,
         emissive: new THREE.Color('#ff5e00'),
         emissiveIntensity: 0,
       });
@@ -946,19 +994,24 @@ export class BridgeSceneController {
       const mainMesh = new THREE.Mesh(geo, mat);
       mainMesh.castShadow = true;
       mainMesh.receiveShadow = true;
+      mainMesh.userData = { inspectType: 'member', memberIndex: idx };
       bridgeGroup.add(mainMesh);
 
       const halfMeshA = new THREE.Mesh(geo, mat);
       halfMeshA.castShadow = true;
       halfMeshA.receiveShadow = true;
       halfMeshA.visible = false;
+      halfMeshA.userData = { inspectType: 'member', memberIndex: idx };
       bridgeGroup.add(halfMeshA);
 
       const halfMeshB = new THREE.Mesh(geo, mat);
       halfMeshB.castShadow = true;
       halfMeshB.receiveShadow = true;
       halfMeshB.visible = false;
+      halfMeshB.userData = { inspectType: 'member', memberIndex: idx };
       bridgeGroup.add(halfMeshB);
+
+      this.inspectableMeshes.push(mainMesh, halfMeshA, halfMeshB);
 
       this.memberVisuals.push({
         memberIndex: idx,
@@ -1004,13 +1057,16 @@ export class BridgeSceneController {
       const meshOuter = new THREE.Mesh(geo, graphiteMat);
       meshOuter.castShadow = true;
       meshOuter.receiveShadow = true;
+      meshOuter.userData = { inspectType: 'node', nodeId: node.id };
       bridgeGroup.add(meshOuter);
 
       const meshInner = new THREE.Mesh(geo, graphiteMat);
       meshInner.castShadow = true;
       meshInner.receiveShadow = true;
+      meshInner.userData = { inspectType: 'node', nodeId: node.id };
       bridgeGroup.add(meshInner);
 
+      this.inspectableMeshes.push(meshOuter, meshInner);
       this.gussetVisuals.push({ nodeId: node.id, meshOuter, meshInner, isTop });
 
       const pattern = isTop ? topBoltPattern : botBoltPattern;
@@ -1164,6 +1220,91 @@ export class BridgeSceneController {
     });
     this.truck.setLoadTons(this.state.loadTons);
     this.scene.add(this.truck.group);
+  }
+
+  /**
+   * Builds precision 3D visual markers for interactive structural node & member inspection:
+   * - Highlighted specific node reticle (core sphere + crisp dual halo ring visible cleanly on top of gussets)
+   * - Secondary bar-endpoint indicator
+   * - Optional 34-node instanced guide markers when "Inspección" mode is toggled on
+   */
+  private buildInspectionVisuals(): void {
+    this.nodeHighlightGroup = new THREE.Group();
+    this.nodeHighlightGroup.visible = false;
+
+    const coreGeo = new THREE.SphereGeometry(0.28, 18, 14);
+    this.nodeHighlightCoreMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.96,
+      depthTest: false,
+      toneMapped: false,
+    });
+    const coreMesh = new THREE.Mesh(coreGeo, this.nodeHighlightCoreMat);
+    coreMesh.renderOrder = 22;
+    this.nodeHighlightGroup.add(coreMesh);
+
+    const ringGeo = new THREE.TorusGeometry(0.62, 0.055, 12, 32);
+    this.nodeHighlightRingMat = new THREE.MeshBasicMaterial({
+      color: '#00c8ff',
+      transparent: true,
+      opacity: 0.94,
+      depthTest: false,
+      toneMapped: false,
+    });
+    const outerRing = new THREE.Mesh(ringGeo, this.nodeHighlightRingMat);
+    outerRing.renderOrder = 21;
+    this.nodeHighlightOuterRing = outerRing;
+    this.nodeHighlightGroup.add(outerRing);
+
+    const crossRing = new THREE.Mesh(ringGeo, this.nodeHighlightRingMat);
+    crossRing.rotation.y = Math.PI / 2;
+    crossRing.scale.setScalar(0.84);
+    crossRing.renderOrder = 21;
+    this.nodeHighlightGroup.add(crossRing);
+
+    this.scene.add(this.nodeHighlightGroup);
+
+    // Secondary muted marker on the opposite endpoint of the inspected structural bar
+    const otherGeo = new THREE.SphereGeometry(0.18, 14, 12);
+    const otherMat = new THREE.MeshBasicMaterial({
+      color: '#38bdf8',
+      transparent: true,
+      opacity: 0.72,
+      depthTest: false,
+      toneMapped: false,
+    });
+    this.otherNodeMarker = new THREE.Mesh(otherGeo, otherMat);
+    this.otherNodeMarker.visible = false;
+    this.otherNodeMarker.renderOrder = 20;
+    this.scene.add(this.otherNodeMarker);
+
+    // Subtle 34-node locator spheres shown when Inspection Mode toggle is active
+    const allNodesGeo = new THREE.SphereGeometry(0.24, 12, 10);
+    const allNodesMat = new THREE.MeshBasicMaterial({
+      color: '#e0f4ff',
+      transparent: true,
+      opacity: 0.76,
+      depthTest: false,
+      toneMapped: false,
+    });
+    this.inspectionNodesInstanced = new THREE.InstancedMesh(
+      allNodesGeo,
+      allNodesMat,
+      this.engine.nodes.length
+    );
+    this.inspectionNodesInstanced.frustumCulled = false;
+    this.inspectionNodesInstanced.visible = this.state.inspectMode;
+    this.inspectionNodesInstanced.renderOrder = 18;
+    this.scene.add(this.inspectionNodesInstanced);
+
+    this.geometriesToDispose.push(coreGeo, ringGeo, otherGeo, allNodesGeo);
+    this.materialsToDispose.push(
+      this.nodeHighlightCoreMat,
+      this.nodeHighlightRingMat,
+      otherMat,
+      allNodesMat
+    );
   }
 
   private buildAtmosphericAndFailureFX(): void {
@@ -1524,6 +1665,7 @@ export class BridgeSceneController {
     const prevLoad = this.state.loadTons;
     const prevFollow = this.state.followTruck;
     const prevSolar = this.state.solarHour;
+    const prevInspect = this.state.inspectMode;
     this.state = { ...this.state, ...next };
     if (next.loadTons !== undefined && next.loadTons !== prevLoad) {
       this.truck.setLoadTons(this.state.loadTons);
@@ -1532,6 +1674,15 @@ export class BridgeSceneController {
       this.state.solarHour = normalizeSolarHour(next.solarHour);
       this.currentDayNight = evaluateDayNightCycle(this.state.solarHour);
       this.applyDayNightLighting(this.currentDayNight);
+    }
+    if (next.inspectMode !== undefined && next.inspectMode !== prevInspect) {
+      if (this.inspectionNodesInstanced) {
+        this.inspectionNodesInstanced.visible = next.inspectMode;
+      }
+      if (!next.inspectMode && this.inspectedMemberId !== null) {
+        this.clearInspection();
+      }
+      this.updateCanvasCursor();
     }
     if (next.followTruck !== undefined && next.followTruck !== prevFollow) {
       if (next.followTruck) {
@@ -1542,6 +1693,78 @@ export class BridgeSceneController {
         this.overviewCameraSettling = true;
       }
     }
+  }
+
+  public clearInspection(): void {
+    this.inspectedMemberId = null;
+    this.inspectedNodeId = null;
+    this.inspectedOtherNodeId = null;
+    if (this.nodeHighlightGroup) {
+      this.nodeHighlightGroup.visible = false;
+    }
+    if (this.otherNodeMarker) {
+      this.otherNodeMarker.visible = false;
+    }
+    this.onInspectionChange?.(null);
+    this.onInspectionAnchorMove?.({ x: -9999, y: -9999, visible: false, nodeX: -9999, nodeY: -9999 });
+  }
+
+  public inspectMember(memberId: number, nodeId?: number): void {
+    const m = this.engine.members[memberId];
+    if (!m) return;
+    this.inspectedMemberId = m.id;
+    this.inspectedNodeId =
+      nodeId !== undefined && (nodeId === m.nodeA || nodeId === m.nodeB) ? nodeId : m.nodeA;
+    this.inspectedOtherNodeId = this.inspectedNodeId === m.nodeA ? m.nodeB : m.nodeA;
+    this.emitInspectionSnapshot();
+    this.updateInspectionProjection();
+  }
+
+  private emitInspectionSnapshot(): void {
+    if (this.inspectedMemberId === null || this.inspectedNodeId === null) return;
+    const snap = buildInspectedElementSnapshot(
+      this.engine,
+      this.inspectedMemberId,
+      this.inspectedNodeId,
+      this.state.material
+    );
+    this.onInspectionChange?.(snap);
+  }
+
+  private updateInspectionProjection(): void {
+    if (this.inspectedMemberId === null || this.inspectedNodeId === null) {
+      return;
+    }
+    const node = this.engine.nodes[this.inspectedNodeId];
+    if (!node) return;
+
+    const width = this.container.clientWidth || window.innerWidth;
+    const height = this.container.clientHeight || window.innerHeight;
+
+    _projNode.set(node.pos.x, node.pos.y, node.pos.z);
+    _projAnchor.set(node.pos.x, node.pos.y + 0.55, node.pos.z);
+
+    _projNode.project(this.camera);
+    _projAnchor.project(this.camera);
+
+    const visible =
+      _projNode.z >= -1 &&
+      _projNode.z <= 1 &&
+      _projAnchor.z >= -1 &&
+      _projAnchor.z <= 1;
+
+    const nodeX = (_projNode.x * 0.5 + 0.5) * width;
+    const nodeY = (-_projNode.y * 0.5 + 0.5) * height;
+    const anchorX = (_projAnchor.x * 0.5 + 0.5) * width;
+    const anchorY = (-_projAnchor.y * 0.5 + 0.5) * height;
+
+    this.onInspectionAnchorMove?.({
+      x: anchorX,
+      y: anchorY,
+      visible,
+      nodeX,
+      nodeY,
+    });
   }
 
   public resetBridge(): void {
@@ -1555,6 +1778,7 @@ export class BridgeSceneController {
     this.currentTimeScale = 1.0;
     this.isSlowMoActive = false;
     for (const mv of this.memberVisuals) {
+      mv.material.emissive.copy(COLOR_RUPTURE_EMISSIVE);
       mv.material.emissiveIntensity = 0;
     }
     const tel = this.engine.solveStaticImmediate(this.state);
@@ -1562,6 +1786,7 @@ export class BridgeSceneController {
     this.engine.pendingSplashEvents.length = 0;
     this.gorgeEnv.riverWater.clearRipples();
     this.syncVisualsFromEngine(0.016);
+    this.emitInspectionSnapshot();
     if (!this.state.followTruck) {
       this.overviewCameraSettling = true;
     } else {
@@ -1683,9 +1908,9 @@ export class BridgeSceneController {
         mv.material.map = this.state.stressMap ? null : mv.baseMap;
         mv.material.metalnessMap = this.state.stressMap ? null : mv.baseMetalnessMap;
         mv.material.metalness = this.state.stressMap ? 0.08 : mv.baseMetalness;
-        mv.material.roughness = this.state.stressMap ? 0.60 : mv.baseRoughness;
-        mv.material.clearcoat = this.state.stressMap ? 0.05 : mv.baseClearcoat;
-        mv.material.envMapIntensity = this.state.stressMap ? 0.42 : 1.46;
+        mv.material.roughness = this.state.stressMap ? 0.68 : mv.baseRoughness;
+        mv.material.clearcoat = this.state.stressMap ? 0.03 : mv.baseClearcoat;
+        mv.material.envMapIntensity = this.state.stressMap ? 0.42 : 0.80;
         mv.material.needsUpdate = true;
       }
 
@@ -1696,15 +1921,68 @@ export class BridgeSceneController {
         mv.material.color.set('#ffffff');
       }
 
-      // Dramatic hot stress/fracture emissive pulse right at rupture & during high plastic strain
-      if (m.failed) {
+      const isInspected = this.inspectedMemberId === m.id;
+
+      // Highlight inspected structural bar cleanly, or show rupture/plastic strain emissive pulse
+      if (isInspected) {
+        mv.material.emissive.copy(m.failed ? COLOR_RUPTURE_EMISSIVE : COLOR_INSPECT_EMISSIVE);
+        mv.material.emissiveIntensity = m.failed ? 0.62 : 0.38;
+      } else if (m.failed) {
         const flash = Math.max(0, 1 - m.failureProgress * 1.15);
+        mv.material.emissive.copy(COLOR_RUPTURE_EMISSIVE);
         mv.material.emissiveIntensity = flash * flash * 0.92;
       } else if (m.utilization > 0.90 && !this.engine.collapsed) {
+        mv.material.emissive.copy(COLOR_RUPTURE_EMISSIVE);
         mv.material.emissiveIntensity = Math.min(0.32, (m.utilization - 0.90) * 3.0);
       } else {
         mv.material.emissiveIntensity = 0;
       }
+    }
+
+    // 1b. Sync 3D highlighted node reticle & inspection mode joint guide markers
+    if (this.nodeHighlightGroup) {
+      if (this.inspectedMemberId !== null && this.inspectedNodeId !== null) {
+        const m = this.engine.members[this.inspectedMemberId];
+        const primaryNode = this.engine.nodes[this.inspectedNodeId];
+        const otherNode =
+          this.inspectedOtherNodeId !== null ? this.engine.nodes[this.inspectedOtherNodeId] : null;
+        if (m && primaryNode) {
+          this.nodeHighlightGroup.visible = true;
+          this.nodeHighlightGroup.position.set(
+            primaryNode.pos.x,
+            primaryNode.pos.y,
+            primaryNode.pos.z
+          );
+          const ringHex = m.failed
+            ? '#ef4444'
+            : m.stress < -0.4e6
+              ? '#f97316'
+              : m.stress > 0.4e6
+                ? '#0ea5e9'
+                : '#38bdf8';
+          this.nodeHighlightRingMat.color.set(ringHex);
+          this.nodeHighlightOuterRing.rotation.z = this.engine.elapsed * 0.9;
+        }
+        if (otherNode && this.otherNodeMarker) {
+          this.otherNodeMarker.visible = true;
+          this.otherNodeMarker.position.set(otherNode.pos.x, otherNode.pos.y, otherNode.pos.z);
+        }
+      } else {
+        this.nodeHighlightGroup.visible = false;
+        if (this.otherNodeMarker) {
+          this.otherNodeMarker.visible = false;
+        }
+      }
+    }
+
+    if (this.inspectionNodesInstanced && this.inspectionNodesInstanced.visible) {
+      for (let i = 0; i < this.engine.nodes.length; i++) {
+        const n = this.engine.nodes[i];
+        _inspectNodePos.set(n.pos.x, n.pos.y, n.pos.z);
+        _inspectNodeMat.compose(_inspectNodePos, _boltQuatPos, _inspectNodeScale);
+        this.inspectionNodesInstanced.setMatrixAt(i, _inspectNodeMat);
+      }
+      this.inspectionNodesInstanced.instanceMatrix.needsUpdate = true;
     }
 
     // 2. Update double gusset plates at all 34 nodes
@@ -2056,9 +2334,12 @@ export class BridgeSceneController {
     // Sync 3D meshes, bolts, signs, lamps, deck bays, bearings, truck, FX & audio
     this.syncVisualsFromEngine(simElapsed);
 
-    // Update tracking camera & OrbitControls on full real-time elapsed so orbiting stays crisp during slow-mo
+    // Update tracking camera & OrbitControls on full real-time elapsed, then strictly prevent terrain/ground clipping
     this.updateCameraTracking(clampedElapsed);
     this.controls.update();
+    if (enforceCameraBounds(this.camera.position, this.controls.target, 3.5)) {
+      this.camera.lookAt(this.controls.target);
+    }
     if (this.postProcessing) {
       this.postProcessing.updateForLighting(this.currentDayNight, this.cameraShakeAmp * 0.55);
       this.postProcessing.render();
@@ -2066,7 +2347,12 @@ export class BridgeSceneController {
       this.renderer.render(this.scene, this.camera);
     }
 
-    // Throttle React telemetry + position slider updates to <= 10 Hz
+    // Project 3D anchor coordinates smoothly at full frame rate (direct DOM transform, zero React rerenders)
+    if (this.inspectedMemberId !== null) {
+      this.updateInspectionProjection();
+    }
+
+    // Throttle React telemetry + inspection readout + position slider updates to <= 10 Hz
     if (now - this.lastHudUpdateMs >= 100) {
       this.lastHudUpdateMs = now;
       this.onTelemetry({
@@ -2074,6 +2360,9 @@ export class BridgeSceneController {
         slowMoActive: this.isSlowMoActive,
         timeScale: this.currentTimeScale,
       });
+      if (this.inspectedMemberId !== null) {
+        this.emitInspectionSnapshot();
+      }
       if (this.state.isPlaying && !this.engine.collapsed) {
         this.onPositionSync(this.state.loadPosition);
       }
@@ -2099,10 +2388,102 @@ export class BridgeSceneController {
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(pr);
     this.postProcessing?.setSize(width, height, pr);
+    if (this.inspectedMemberId !== null) {
+      this.updateInspectionProjection();
+    }
   };
 
-  private handleFirstGesture = (): void => {
+  private updateCanvasCursor(): void {
+    const el = this.renderer.domElement;
+    if (this.isHoveringInspectable) {
+      el.style.cursor = 'pointer';
+    } else if (this.state.inspectMode) {
+      el.style.cursor = 'crosshair';
+    } else {
+      el.style.cursor = '';
+    }
+  }
+
+  private raycastStructuralElement(clientX: number, clientY: number): THREE.Intersection | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const hits = this.raycaster.intersectObjects(this.inspectableMeshes, false);
+    for (const hit of hits) {
+      if (hit.object.visible) {
+        return hit;
+      }
+    }
+    return null;
+  }
+
+  private handlePointerDown = (e: PointerEvent): void => {
     this.audioEngine.unlock();
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    this.pointerDownPos = {
+      x: e.clientX,
+      y: e.clientY,
+      timeMs: performance.now(),
+      active: true,
+    };
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (e.pointerType !== 'mouse') return;
+    const now = performance.now();
+    if (now - this.lastHoverRaycastMs < 48) return;
+    this.lastHoverRaycastMs = now;
+    const hit = this.raycastStructuralElement(e.clientX, e.clientY);
+    const hovering = hit !== null;
+    if (hovering !== this.isHoveringInspectable) {
+      this.isHoveringInspectable = hovering;
+      this.updateCanvasCursor();
+    }
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (!this.pointerDownPos.active) return;
+    this.pointerDownPos.active = false;
+    const dx = e.clientX - this.pointerDownPos.x;
+    const dy = e.clientY - this.pointerDownPos.y;
+    const distSq = dx * dx + dy * dy;
+    const elapsed = performance.now() - this.pointerDownPos.timeMs;
+
+    // Only treat clean clicks/taps (not camera orbit drags) as structural inspection picks
+    if (distSq > 36 || elapsed > 480) return;
+
+    const hit = this.raycastStructuralElement(e.clientX, e.clientY);
+    if (!hit) {
+      if (this.inspectedMemberId !== null) {
+        this.clearInspection();
+      }
+      return;
+    }
+
+    const data = hit.object.userData as {
+      inspectType?: 'member' | 'node';
+      memberIndex?: number;
+      nodeId?: number;
+    };
+
+    if (data.inspectType === 'member' && data.memberIndex !== undefined) {
+      const m = this.engine.members[data.memberIndex];
+      if (!m) return;
+      const picked = selectClosestNodeForHit(
+        m,
+        this.engine.nodes[m.nodeA],
+        this.engine.nodes[m.nodeB],
+        { x: hit.point.x, y: hit.point.y, z: hit.point.z }
+      );
+      this.inspectMember(m.id, picked.primaryNodeId);
+    } else if (data.inspectType === 'node' && data.nodeId !== undefined) {
+      const domMemberId = selectDominantMemberForNode(this.engine, data.nodeId);
+      if (domMemberId !== null) {
+        this.inspectMember(domMemberId, data.nodeId);
+      }
+    }
   };
 
   private handleControlsStart = (): void => {
@@ -2136,7 +2517,9 @@ export class BridgeSceneController {
     clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('orientationchange', this.handleResize);
-    this.renderer.domElement.removeEventListener('pointerdown', this.handleFirstGesture);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
+    this.renderer.domElement.removeEventListener('pointermove', this.handlePointerMove);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.controls.removeEventListener('start', this.handleControlsStart);

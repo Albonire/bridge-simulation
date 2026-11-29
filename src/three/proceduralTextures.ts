@@ -118,10 +118,12 @@ export function createPaintedSteelMaps(
   cCtx.fillStyle = baseHex;
   cCtx.fillRect(0, 0, size, size);
 
-  // Calibrated satin-gloss roughness (~0.34) & painted metalness (~0.36)
-  rCtx.fillStyle = 'rgb(88,88,88)';
+  // Calibrated satin industrial bridge epoxy paint:
+  // roughnessMap multiplies material.roughness in Three.js, so keep painted enamel ~0.82 (rgb 210)
+  // and painted dielectric metalness low (~0.18, rgb 46) while bare chipped edges remain bright steel.
+  rCtx.fillStyle = 'rgb(208,208,208)';
   rCtx.fillRect(0, 0, size, size);
-  mCtx.fillStyle = 'rgb(92,92,92)';
+  mCtx.fillStyle = 'rgb(46,46,46)';
   mCtx.fillRect(0, 0, size, size);
   hCtx.fillStyle = 'rgb(128,128,128)';
   hCtx.fillRect(0, 0, size, size);
@@ -129,12 +131,12 @@ export function createPaintedSteelMaps(
   // Subtle industrial enamel sheen variation & rolled mill bands
   for (let y = 0; y < size; y += 2) {
     const v = hash2D(y, 1, seed);
-    const alpha = 0.018 + v * 0.028;
+    const alpha = 0.018 + v * 0.026;
     cCtx.fillStyle = v > 0.5 ? `rgba(255,255,255,${alpha})` : `rgba(8,14,22,${alpha})`;
     cCtx.fillRect(0, y, size, 2);
 
-    const rv = Math.floor(72 + v * 36);
-    rCtx.fillStyle = `rgba(${rv},${rv},${rv},0.34)`;
+    const rv = Math.floor(188 + v * 42);
+    rCtx.fillStyle = `rgba(${rv},${rv},${rv},0.36)`;
     rCtx.fillRect(0, y, size, 2);
 
     const hv = Math.floor(116 + v * 24);
@@ -152,8 +154,8 @@ export function createPaintedSteelMaps(
     hCtx.fillStyle = `rgba(${hv},${hv},${hv},0.35)`;
     hCtx.fillRect(x, y, sz, sz);
 
-    const rv = Math.floor(74 + v * 34);
-    rCtx.fillStyle = `rgba(${rv},${rv},${rv},0.22)`;
+    const rv = Math.floor(184 + v * 44);
+    rCtx.fillStyle = `rgba(${rv},${rv},${rv},0.26)`;
     rCtx.fillRect(x, y, sz, sz);
   }
 
@@ -165,36 +167,36 @@ export function createPaintedSteelMaps(
     cCtx.fillRect(0, seamY + 2, size, 1.5);
     hCtx.fillStyle = 'rgb(184,184,184)';
     hCtx.fillRect(0, seamY - 1, size, 3);
-    rCtx.fillStyle = 'rgb(122,122,122)';
+    rCtx.fillStyle = 'rgb(226,226,226)';
     rCtx.fillRect(0, seamY - 1, size, 3);
   }
 
-  // Industrial handling micro-scratches & bright brushed-steel primer chips
+  // Industrial handling micro-scratches & satin brushed-steel primer chips
   for (let i = 0; i < 520; i++) {
     const x = hash2D(i, 2, seed) * size;
     const y = hash2D(i, 3, seed) * size;
     const w = 6 + hash2D(i, 4, seed) * 28;
     const h = 1 + hash2D(i, 5, seed) * 1.8;
-    const isChip = hash2D(i, 6, seed) > 0.76;
+    const isChip = hash2D(i, 6, seed) > 0.78;
 
     if (isChip) {
-      cCtx.fillStyle = 'rgba(218,226,235,0.34)';
+      cCtx.fillStyle = 'rgba(205,214,224,0.32)';
       cCtx.fillRect(x, y, w * 0.62, h);
-      rCtx.fillStyle = 'rgba(38,38,38,0.72)';
+      rCtx.fillStyle = 'rgba(122,122,122,0.72)';
       rCtx.fillRect(x, y, w * 0.62, h);
-      mCtx.fillStyle = 'rgba(244,244,244,0.88)';
+      mCtx.fillStyle = 'rgba(215,215,215,0.85)';
       mCtx.fillRect(x, y, w * 0.62, h);
       hCtx.fillStyle = 'rgb(88,88,88)';
       hCtx.fillRect(x, y, w * 0.62, h);
     } else {
       cCtx.fillStyle = 'rgba(14,16,20,0.06)';
       cCtx.fillRect(x, y, w, h);
-      rCtx.fillStyle = 'rgba(138,138,138,0.30)';
+      rCtx.fillStyle = 'rgba(228,228,228,0.34)';
       rCtx.fillRect(x, y, w, h);
     }
   }
 
-  // Crisp metallic edge-wear highlights along flange boundaries
+  // Subtle metallic edge-wear along flange boundaries (brushed steel, never mirror chrome)
   for (let i = 0; i < 180; i++) {
     const x = hash2D(i, 21, seed) * size;
     const bw = 4 + hash2D(i, 22, seed) * 16;
@@ -202,11 +204,11 @@ export function createPaintedSteelMaps(
     const onTop = i % 2 === 0;
     const ey = onTop ? 0 : size - bh;
 
-    cCtx.fillStyle = 'rgba(214,224,234,0.42)';
+    cCtx.fillStyle = 'rgba(202,212,222,0.38)';
     cCtx.fillRect(x, ey, bw, bh);
-    mCtx.fillStyle = 'rgb(242,242,242)';
+    mCtx.fillStyle = 'rgb(210,210,210)';
     mCtx.fillRect(x, ey, bw, bh);
-    rCtx.fillStyle = 'rgb(42,42,42)';
+    rCtx.fillStyle = 'rgb(124,124,124)';
     rCtx.fillRect(x, ey, bw, bh);
     hCtx.fillStyle = 'rgb(96,96,96)';
     hCtx.fillRect(x, ey, bw, bh);
