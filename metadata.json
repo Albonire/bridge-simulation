@@ -1,0 +1,6 @@
+{
+  "name": "Simulador Estructural de Puente Warren 3D",
+  "description": "Simulación estructural interactiva en 3D de un puente metálico de cercha Warren con análisis de esfuerzos en tiempo real, carga móvil, viento lateral y falla progresiva.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

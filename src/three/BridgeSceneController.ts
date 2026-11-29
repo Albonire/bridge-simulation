@@ -1,0 +1,2159 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  WarrenTrussEngine,
+  SimulationParams,
+  SimulationTelemetry,
+  MemberCategory,
+  NUM_BAYS,
+  BAY_LENGTH,
+  BRIDGE_WIDTH,
+  HALF_WIDTH,
+  SPAN_LENGTH,
+  WATER_LEVEL_Y,
+} from '../simulation/trussEngine';
+import {
+  createPaintedSteelMaps,
+  createGraphiteSteelMaps,
+  createConcreteMaps,
+  createBallastBlockMaps,
+  createAsphaltDeckMaps,
+  createHazardStripeMaps,
+  createTerrainMaps,
+  createWaterNormalMap,
+  createPortalSignTexture,
+  createBridgeNameplateTexture,
+  createContactShadowTexture,
+  createSoftParticleTexture,
+  PBRMapSet,
+} from './proceduralTextures';
+import {
+  createProfiledBeamUnitGeometry,
+  createGussetPlateGeometry,
+  createHexBoltGeometry,
+  createFixedPinBearing,
+  createRollerBearing,
+  createExpansionJoint,
+  createPortalClearanceSign,
+  createBridgeLampPost,
+  createMidSpanNameplate,
+} from './bridgeGeometry';
+import { createIndustrialTestTruck, TestTruckRig } from './testTruck';
+import { createGorgeEnvironment, GorgeEnvironment } from './environment';
+import { BridgeAudioEngine } from './BridgeAudioEngine';
+import { FailureDebrisSystem } from './FailureDebrisSystem';
+import { createCinematicPostProcessing, CinematicPostProcessing } from './postProcessing';
+import {
+  ScenicFailureState,
+  Vec3Like,
+  createInitialScenicFailureState,
+  stepScenicFailure,
+  computeFollowCameraGoal,
+  computeFailureFocusCameraGoal,
+} from '../simulation/cameraAndTime';
+import {
+  DayNightLightingState,
+  DEFAULT_CYCLE_HOURS_PER_SEC,
+  evaluateDayNightCycle,
+  normalizeSolarHour,
+} from '../simulation/dayNightCycle';
+
+export interface SceneControlState extends SimulationParams {
+  isPlaying: boolean;
+  stressMap: boolean;
+  followTruck: boolean;
+  slowMoOnFailure: boolean;
+  solarHour: number;
+  dayNightAuto: boolean;
+}
+
+export interface TelemetryUpdate extends SimulationTelemetry {
+  slowMoActive: boolean;
+  timeScale: number;
+}
+
+interface MemberVisual {
+  memberIndex: number;
+  category: MemberCategory;
+  mainMesh: THREE.Mesh;
+  halfMeshA: THREE.Mesh;
+  halfMeshB: THREE.Mesh;
+  material: THREE.MeshPhysicalMaterial;
+  baseColor: THREE.Color;
+  baseMap: THREE.Texture | null;
+  baseMetalnessMap: THREE.Texture | null;
+  baseMetalness: number;
+  baseRoughness: number;
+  baseClearcoat: number;
+}
+
+interface GussetVisual {
+  nodeId: number;
+  meshOuter: THREE.Mesh;
+  meshInner: THREE.Mesh;
+  isTop: boolean;
+}
+
+interface BoltBinding {
+  nodeId: number;
+  localOffset: THREE.Vector3;
+  zSign: number;
+}
+
+interface DeckBayVisual {
+  bayIndex: number;
+  group: THREE.Group;
+}
+
+interface PortalSignBinding {
+  leftNodeId: number;
+  rightNodeId: number;
+  group: THREE.Group;
+}
+
+interface LampPostBinding {
+  nodeId: number;
+  group: THREE.Group;
+}
+
+interface NameplateBinding {
+  nodeA: number;
+  nodeB: number;
+  zFacingSign: number;
+  group: THREE.Group;
+}
+
+interface WindStreakData {
+  x: number;
+  y: number;
+  z: number;
+  speedMul: number;
+  phase: number;
+  lengthMul: number;
+}
+
+interface ParticleSlot {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  r: number;
+  g: number;
+  b: number;
+  gravity: number;
+}
+
+interface SplashRingSlot {
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+  active: boolean;
+  life: number;
+  maxLife: number;
+}
+
+// Reusable scratch math objects (zero per-frame GC allocations)
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _mid = new THREE.Vector3();
+const _dir = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+const _altUp = new THREE.Vector3(1, 0, 0);
+const _side = new THREE.Vector3();
+const _orthoUp = new THREE.Vector3();
+const _rotMat = new THREE.Matrix4();
+const _endA = new THREE.Vector3();
+const _endB = new THREE.Vector3();
+const _boltMat = new THREE.Matrix4();
+const _boltPos = new THREE.Vector3();
+const _boltQuatPos = new THREE.Quaternion();
+const _boltQuatNeg = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+const _unitScale = new THREE.Vector3(1, 1, 1);
+const _windMat = new THREE.Matrix4();
+const _windPos = new THREE.Vector3();
+const _windQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+const _windScale = new THREE.Vector3(1, 1, 1);
+const _prevTarget = new THREE.Vector3();
+const _targetDelta = new THREE.Vector3();
+const _exhaustLocal = new THREE.Vector3(2.02, 3.72, -1.28);
+const _exhaustWorld = new THREE.Vector3();
+
+// Stress map engineering color stops (calibrated for ACES daylight contrast)
+const COLOR_NEUTRAL = new THREE.Color('#95a3b0');
+const COLOR_TENSION_MID = new THREE.Color('#1468bd');
+const COLOR_TENSION_HIGH = new THREE.Color('#05347a');
+const COLOR_COMP_MID = new THREE.Color('#f25c05');
+const COLOR_COMP_HIGH = new THREE.Color('#b81111');
+const COLOR_FAILED = new THREE.Color('#7f0409');
+const _tmpColor = new THREE.Color();
+
+interface WebGLProbe {
+  supported: boolean;
+  isSoftware: boolean;
+}
+
+/**
+ * Cross-browser WebGL capability probe (Chrome, Safari, Firefox, Edge, iOS WebKit, Android Chrome).
+ * Checks WebGL2 then falls back cleanly to WebGL1, safely handling privacy-restricted debug info.
+ */
+function probeWebGL(): WebGLProbe {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl =
+      (canvas.getContext('webgl2') as WebGL2RenderingContext | null) ||
+      (canvas.getContext('webgl') as WebGLRenderingContext | null) ||
+      (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null);
+    if (!gl) {
+      return { supported: false, isSoftware: true };
+    }
+    let gpu = '';
+    try {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      gpu = String(gl.getParameter(param) || '');
+    } catch {
+      gpu = '';
+    }
+    try {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    } catch {
+      // Ignore cleanup errors on restricted mobile browsers
+    }
+    const isSoftware = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    return { supported: true, isSoftware };
+  } catch {
+    return { supported: false, isSoftware: true };
+  }
+}
+
+export class BridgeSceneController {
+  private container: HTMLElement;
+  private isSoftwareGl: boolean;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private postProcessing!: CinematicPostProcessing;
+  private envTex: THREE.Texture | null = null;
+
+  public engine: WarrenTrussEngine;
+  private state: SceneControlState;
+  private onTelemetry: (telemetry: TelemetryUpdate) => void;
+  private onPositionSync: (pos: number) => void;
+  private onSolarHourSync?: (hour: number) => void;
+  private onWebGLError?: (message: string | null) => void;
+
+  // Dynamic day-night lighting & night luminaire handles
+  private sunLight!: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private rimLight!: THREE.DirectionalLight;
+  private bridgeNightLights: THREE.PointLight[] = [];
+  private lampLensMat!: THREE.MeshStandardMaterial;
+  private headlightMat!: THREE.MeshStandardMaterial;
+  private taillightMat!: THREE.MeshStandardMaterial;
+  private currentDayNight!: DayNightLightingState;
+  private sceneFog!: THREE.FogExp2;
+
+  private memberVisuals: MemberVisual[] = [];
+  private gussetVisuals: GussetVisual[] = [];
+  private boltInstanced!: THREE.InstancedMesh;
+  private boltBindings: BoltBinding[] = [];
+  private deckBays: DeckBayVisual[] = [];
+  private portalSigns: PortalSignBinding[] = [];
+  private lampPosts: LampPostBinding[] = [];
+  private nameplates: NameplateBinding[] = [];
+  private rollerBearings: Array<{ rollerCarriage: THREE.Group; rollers: THREE.Mesh[] }> = [];
+  private truck!: TestTruckRig;
+  private gorgeEnv!: GorgeEnvironment;
+  private audioEngine!: BridgeAudioEngine;
+  private debrisSystem!: FailureDebrisSystem;
+
+  // Dynamic wind & structural failure/splash FX pools
+  private windInstanced!: THREE.InstancedMesh;
+  private windMat!: THREE.MeshBasicMaterial;
+  private windStreaks: WindStreakData[] = [];
+
+  private particleSlots: ParticleSlot[] = [];
+  private particlePoints!: THREE.Points;
+  private particlePosAttr!: THREE.BufferAttribute;
+  private particleColAttr!: THREE.BufferAttribute;
+  private splashRings: SplashRingSlot[] = [];
+
+  private texturesToDispose: THREE.Texture[] = [];
+  private geometriesToDispose: THREE.BufferGeometry[] = [];
+  private materialsToDispose: THREE.Material[] = [];
+
+  private frameId = 0;
+  private disposed = false;
+  private contextLost = false;
+  private lastTimeMs = 0;
+  private lastHudUpdateMs = 0;
+  private lastTruckX = 0;
+  private lastTruckSeamIdx = -999;
+  private smoothedTruckSpeedMs = 0;
+  private peakStressPos = { x: 0, y: 2.5, z: 0 };
+  private playDirection = 1;
+  private appliedStressMap = false;
+  private lastLayoutBucket: 'portrait' | 'compact' | 'desktop' | null = null;
+  private followCameraSettling = false;
+  private overviewCameraSettling = false;
+  private scenicFailure: ScenicFailureState = createInitialScenicFailureState();
+  private isFocusingFailure = false;
+  private latestFailureEventPos: Vec3Like | null = null;
+  private cameraShakeAmp = 0;
+  private currentTimeScale = 1.0;
+  private isSlowMoActive = false;
+  private exhaustSpawnTimer = 0;
+  private abutmentShockDustFired = false;
+
+  constructor(
+    container: HTMLElement,
+    initialState: SceneControlState,
+    onTelemetry: (telemetry: TelemetryUpdate) => void,
+    onPositionSync: (pos: number) => void,
+    onSolarHourSync?: (hour: number) => void,
+    onWebGLError?: (message: string | null) => void
+  ) {
+    this.container = container;
+    this.state = { ...initialState };
+    this.onTelemetry = onTelemetry;
+    this.onPositionSync = onPositionSync;
+    this.onSolarHourSync = onSolarHourSync;
+    this.onWebGLError = onWebGLError;
+
+    const probe = probeWebGL();
+    if (!probe.supported) {
+      throw new Error('Tu navegador no admite aceleración WebGL para renderizar la simulación 3D.');
+    }
+    this.isSoftwareGl = probe.isSoftware;
+    this.engine = new WarrenTrussEngine();
+
+    // 1. Renderer setup with studio ACES tone mapping & cross-browser resilience
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+      alpha: false,
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.04;
+    const width = container.clientWidth || window.innerWidth;
+    const height = container.clientHeight || window.innerHeight;
+    const isMobileViewport = Math.min(width, height) < 640;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, isMobileViewport ? 1.75 : 2)
+    );
+    this.renderer.setSize(width, height);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    container.appendChild(this.renderer.domElement);
+
+    // 2. Scene, dynamic atmospheric horizon fog & procedural outdoor sky PMREM reflections
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#9cd3f7');
+    this.sceneFog = new THREE.FogExp2('#c2e2f7', 0.0028);
+    this.scene.fog = this.sceneFog;
+
+    try {
+      const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+      const envScene = new THREE.Scene();
+      // Smooth outdoor sky-horizon-earth reflection dome (no boxy studio softbox blobs on the river)
+      const domeGeo = new THREE.SphereGeometry(20, 32, 20);
+      const domeMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        vertexShader: `
+          varying vec3 vDir;
+          void main() {
+            vDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          varying vec3 vDir;
+          void main() {
+            vec3 d = normalize(vDir);
+            float h = d.y;
+            vec3 zenith = vec3(0.24, 0.56, 0.96);
+            vec3 horizon = vec3(0.84, 0.92, 0.99);
+            vec3 ground = vec3(0.32, 0.30, 0.26);
+            vec3 col = h >= 0.0
+              ? mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.55))
+              : mix(horizon * 0.72, ground, pow(clamp(-h, 0.0, 1.0), 0.45));
+            // Subtle high-altitude sky luminance bands for crisp ray-traced metallic flange sheen
+            float highSun = pow(max(dot(d, normalize(vec3(0.45, 0.78, 0.42))), 0.0), 28.0);
+            float oppSky = pow(max(dot(d, normalize(vec3(-0.62, 0.54, -0.56))), 0.0), 10.0);
+            col += vec3(1.15, 1.10, 0.98) * highSun * 0.85;
+            col += vec3(0.55, 0.78, 1.05) * oppSky * 0.35;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+      const domeMesh = new THREE.Mesh(domeGeo, domeMat);
+      envScene.add(domeMesh);
+      const envRT = pmremGenerator.fromScene(envScene, 0.035);
+      this.envTex = envRT.texture;
+      this.scene.environment = this.envTex;
+      this.scene.environmentIntensity = 0.72;
+      domeGeo.dispose();
+      domeMat.dispose();
+      pmremGenerator.dispose();
+    } catch {
+      // Graceful fallback on WebGL1 mobile devices where PMREM float targets may be unavailable
+      this.envTex = null;
+    }
+
+    // 3. Camera & Touch-Friendly OrbitControls with aspect-aware mobile/desktop framing
+    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 420);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = !this.isSoftwareGl;
+    this.controls.dampingFactor = 0.065;
+    this.controls.rotateSpeed = isMobileViewport ? 0.78 : 0.9;
+    this.controls.minDistance = 12;
+    this.controls.maxDistance = 115;
+    this.controls.minPolarAngle = 0.14;
+    this.controls.maxPolarAngle = Math.PI * 0.478; // Prevents camera dipping beneath river surface
+    this.controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
+    this.controls.addEventListener('start', this.handleControlsStart);
+    this.applyResponsiveCamera(width, height, true);
+
+    // 4. Studio Outdoor Daylight Rig (Warm key sun + cool/warm Hemisphere + subtle sky rim fill)
+    this.setupLighting(isMobileViewport);
+
+    // 5. Build Procedural PBR Materials, Gorge Environment, Detailed Warren Bridge, Truck & FX Pools
+    this.buildSceneAssets();
+    this.buildAtmosphericAndFailureFX();
+
+    // 5b. HDR Cinematic Post-Processing (light specular/luminaire bloom + subtle optical vignette)
+    this.postProcessing = createCinematicPostProcessing(
+      this.renderer,
+      this.scene,
+      this.camera,
+      width,
+      height,
+      this.renderer.getPixelRatio(),
+      this.isSoftwareGl
+    );
+
+    // 5c. Apply initial procedural solar lighting state
+    this.currentDayNight = evaluateDayNightCycle(this.state.solarHour);
+    this.applyDayNightLighting(this.currentDayNight);
+
+    // 5c. Procedural 3D spatial audio engine attached to camera listener & test truck
+    this.audioEngine = new BridgeAudioEngine(this.camera, this.scene, this.truck.group, false);
+
+    // 6. Solve initial static equilibrium so bridge starts settled on frame 0
+    const initTel = this.engine.solveStaticImmediate(this.state);
+    this.engine.pendingFailureEvents.length = 0;
+    this.engine.pendingSplashEvents.length = 0;
+    this.syncVisualsFromEngine(0.016);
+    this.onTelemetry({ ...initTel, slowMoActive: false, timeScale: 1.0 });
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleResize);
+    this.renderer.domElement.addEventListener('pointerdown', this.handleFirstGesture, { passive: true });
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored, false);
+
+    // 7. Start simulation & render loop
+    this.lastTimeMs = performance.now();
+    this.tick();
+  }
+
+  private applyResponsiveCamera(width: number, height: number, forceFrame: boolean): void {
+    const aspect = Math.max(0.35, width / Math.max(1, height));
+    const bucket: 'portrait' | 'compact' | 'desktop' =
+      aspect < 0.85 ? 'portrait' : aspect < 1.25 ? 'compact' : 'desktop';
+
+    this.camera.aspect = aspect;
+    if (bucket === 'portrait') {
+      this.camera.fov = 56;
+      this.controls.maxDistance = 140;
+    } else if (bucket === 'compact') {
+      this.camera.fov = 44;
+      this.controls.maxDistance = 98;
+    } else {
+      this.camera.fov = 40;
+      this.controls.maxDistance = 88;
+    }
+
+    if (forceFrame || this.lastLayoutBucket !== bucket) {
+      if (bucket === 'portrait') {
+        // Compute distance so the full 48m bridge + both abutments sit cleanly inside narrow 390px phone screens
+        this.camera.position.set(55.0, 23.0, 74.0);
+        this.controls.target.set(0, -0.5, 0);
+      } else if (bucket === 'compact') {
+        this.camera.position.set(34.0, 15.8, 46.5);
+        this.controls.target.set(0, 0.8, 0);
+      } else {
+        this.camera.position.set(32.5, 14.8, 41.5);
+        this.controls.target.set(0, 1.0, 0);
+      }
+      this.lastLayoutBucket = bucket;
+    }
+
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
+  private setupLighting(isMobileViewport: boolean): void {
+    // Dynamic sky / canyon earth hemisphere bounce driven by day-night cycle
+    const hemi = new THREE.HemisphereLight('#9ed6ff', '#9c8566', 0.88);
+    hemi.position.set(0, 60, 0);
+    this.scene.add(hemi);
+    this.hemiLight = hemi;
+
+    // Ultra-crisp shadow-casting solar/lunar key directional light (4096 desktop / 2048 mobile / 1024 software GL)
+    const sun = new THREE.DirectionalLight('#fff5e0', 2.55);
+    sun.position.set(34, 46, 28);
+    sun.castShadow = true;
+    const shadowSize = this.isSoftwareGl ? 1024 : isMobileViewport ? 2048 : 4096;
+    sun.shadow.mapSize.set(shadowSize, shadowSize);
+    sun.shadow.camera.near = 8;
+    sun.shadow.camera.far = 148;
+    sun.shadow.camera.left = -33;
+    sun.shadow.camera.right = 33;
+    sun.shadow.camera.top = 22;
+    sun.shadow.camera.bottom = -18;
+    sun.shadow.bias = -0.00028;
+    sun.shadow.normalBias = 0.018;
+    sun.shadow.radius = 2.2;
+    this.scene.add(sun);
+    this.sunLight = sun;
+
+    // Sculpted opposing atmospheric rim light for crisp ray-traced-look metallic flange highlights
+    const rim = new THREE.DirectionalLight('#7ac4ff', 0.65);
+    rim.position.set(-32, 22, -34);
+    this.scene.add(rim);
+    this.rimLight = rim;
+
+    // Architectural warm nocturnal bridge deck lighting pools (auto-ignite at dusk & night!)
+    for (const lx of [-14.0, 0.0, 14.0]) {
+      const lampPool = new THREE.PointLight('#ffca74', 0, 28, 1.5);
+      lampPool.position.set(lx, 4.2, 0);
+      this.scene.add(lampPool);
+      this.bridgeNightLights.push(lampPool);
+    }
+  }
+
+  private applyDayNightLighting(dn: DayNightLightingState): void {
+    this.sunLight.position.set(dn.sunPosition.x, dn.sunPosition.y, dn.sunPosition.z);
+    this.sunLight.color.setRGB(dn.keyLightColor.r, dn.keyLightColor.g, dn.keyLightColor.b);
+    this.sunLight.intensity = dn.keyLightIntensity;
+
+    this.hemiLight.color.setRGB(dn.hemiSkyColor.r, dn.hemiSkyColor.g, dn.hemiSkyColor.b);
+    this.hemiLight.groundColor.setRGB(
+      dn.hemiGroundColor.r,
+      dn.hemiGroundColor.g,
+      dn.hemiGroundColor.b
+    );
+    this.hemiLight.intensity = dn.hemiIntensity;
+
+    this.rimLight.color.setRGB(dn.rimLightColor.r, dn.rimLightColor.g, dn.rimLightColor.b);
+    this.rimLight.intensity = dn.rimLightIntensity;
+
+    this.scene.environmentIntensity = dn.envIntensity;
+
+    this.sceneFog.color.setRGB(dn.fogColor.r, dn.fogColor.g, dn.fogColor.b);
+    this.sceneFog.density = dn.fogDensity;
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.setRGB(dn.fogColor.r, dn.fogColor.g, dn.fogColor.b);
+    }
+    this.renderer.toneMappingExposure = dn.exposure;
+
+    // Automatically ignite warm architectural bridge luminaires & brighter truck beams at dusk/night
+    const lampIntensity = dn.nightLampFactor * 15.5;
+    for (const pl of this.bridgeNightLights) {
+      pl.intensity = lampIntensity;
+    }
+    if (this.lampLensMat) {
+      this.lampLensMat.emissiveIntensity = 0.5 + dn.nightLampFactor * 2.2;
+    }
+    if (this.headlightMat) {
+      this.headlightMat.emissiveIntensity = 0.65 + dn.nightLampFactor * 2.4;
+    }
+    if (this.taillightMat) {
+      this.taillightMat.emissiveIntensity = 0.5 + dn.nightLampFactor * 1.9;
+    }
+    if (this.postProcessing) {
+      this.postProcessing.updateForLighting(dn, this.cameraShakeAmp * 0.55);
+    }
+  }
+
+  private trackMaps(maps: PBRMapSet): PBRMapSet {
+    this.texturesToDispose.push(maps.map, maps.normalMap, maps.roughnessMap);
+    if (maps.metalnessMap) {
+      this.texturesToDispose.push(maps.metalnessMap);
+    }
+    return maps;
+  }
+
+  private buildSceneAssets(): void {
+    const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy() || 1);
+
+    // Generate all vivid next-level procedural Canvas 2D PBR texture packs (Sobel RGB Normal + Metalness + Roughness)
+    const vermilionMaps = this.trackMaps(createPaintedSteelMaps('#EC481C', maxAniso, 1));
+    const cobaltMaps = this.trackMaps(createPaintedSteelMaps('#166CC2', maxAniso, 2));
+    const tealMaps = this.trackMaps(createPaintedSteelMaps('#109A8E', maxAniso, 3));
+    const yellowMaps = this.trackMaps(createPaintedSteelMaps('#FFB703', maxAniso, 4));
+    const graphiteMaps = this.trackMaps(createGraphiteSteelMaps(maxAniso));
+    const concreteMaps = this.trackMaps(createConcreteMaps(maxAniso));
+    const ballastMaps = this.trackMaps(createBallastBlockMaps(maxAniso));
+    const asphaltMaps = this.trackMaps(createAsphaltDeckMaps(maxAniso));
+    const hazardMaps = this.trackMaps(createHazardStripeMaps(maxAniso));
+    const terrainMaps = this.trackMaps(createTerrainMaps(maxAniso));
+    const waterNormal = createWaterNormalMap(maxAniso);
+    const portalSignTex = createPortalSignTexture(maxAniso);
+    const bridgeNameplateTex = createBridgeNameplateTexture(maxAniso);
+    const contactShadowTex = createContactShadowTexture();
+    this.texturesToDispose.push(waterNormal, portalSignTex, bridgeNameplateTex, contactShadowTex);
+
+    // Shared calibrated ray-traced-look MeshPhysicalMaterial PBR set with dual-lobe clearcoat reflections
+    const graphiteMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      map: graphiteMaps.map,
+      normalMap: graphiteMaps.normalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: graphiteMaps.roughnessMap,
+      roughness: 0.34,
+      metalness: 0.88,
+      clearcoat: 0.32,
+      clearcoatRoughness: 0.24,
+      envMapIntensity: 1.48,
+    });
+
+    const machinedSteelMat = new THREE.MeshPhysicalMaterial({
+      color: '#dce6f0',
+      roughness: 0.16,
+      metalness: 0.96,
+      clearcoat: 0.45,
+      clearcoatRoughness: 0.14,
+      envMapIntensity: 1.65,
+    });
+
+    const bronzeBushingMat = new THREE.MeshPhysicalMaterial({
+      color: '#d89f48',
+      roughness: 0.26,
+      metalness: 0.90,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.20,
+      envMapIntensity: 1.55,
+    });
+
+    // Bright galvanized hex bolts catch razor-sharp specular glints against dark machined gusset plates
+    const boltSteelMat = new THREE.MeshPhysicalMaterial({
+      color: '#bcccd9',
+      roughness: 0.18,
+      metalness: 0.95,
+      clearcoat: 0.4,
+      clearcoatRoughness: 0.16,
+      envMapIntensity: 1.65,
+    });
+
+    const tealMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      map: tealMaps.map,
+      normalMap: tealMaps.normalMap,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughnessMap: tealMaps.roughnessMap,
+      metalnessMap: tealMaps.metalnessMap,
+      roughness: 0.34,
+      metalness: 0.86,
+      clearcoat: 0.50,
+      clearcoatRoughness: 0.19,
+      envMapIntensity: 1.42,
+    });
+
+    const yellowPaintMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      map: yellowMaps.map,
+      normalMap: yellowMaps.normalMap,
+      normalScale: new THREE.Vector2(0.8, 0.8),
+      roughnessMap: yellowMaps.roughnessMap,
+      metalnessMap: yellowMaps.metalnessMap,
+      roughness: 0.28,
+      metalness: 0.72,
+      clearcoat: 0.68,
+      clearcoatRoughness: 0.15,
+      envMapIntensity: 1.45,
+    });
+
+    const hazardMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      map: hazardMaps.map,
+      normalMap: hazardMaps.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: hazardMaps.roughnessMap,
+      roughness: 0.36,
+      metalness: 0.24,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.24,
+    });
+
+    const portalSignMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      map: portalSignTex,
+      roughness: 0.36,
+      metalness: 0.18,
+    });
+
+    const bridgeNameplateMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      map: bridgeNameplateTex,
+      roughness: 0.30,
+      metalness: 0.66,
+      clearcoat: 0.45,
+      clearcoatRoughness: 0.18,
+      envMapIntensity: 1.45,
+    });
+
+    const lampLensMat = new THREE.MeshStandardMaterial({
+      color: '#fff8e1',
+      emissive: '#ffd98a',
+      emissiveIntensity: 0.55,
+      roughness: 0.18,
+      metalness: 0.08,
+    });
+    this.lampLensMat = lampLensMat;
+
+    const concreteMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      map: concreteMaps.map,
+      normalMap: concreteMaps.normalMap,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughnessMap: concreteMaps.roughnessMap,
+      roughness: 0.86,
+      metalness: 0.02,
+    });
+
+    const concreteBallastMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      map: ballastMaps.map,
+      normalMap: ballastMaps.normalMap,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughnessMap: ballastMaps.roughnessMap,
+      roughness: 0.80,
+      metalness: 0.06,
+    });
+
+    const asphaltMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      map: asphaltMaps.map,
+      normalMap: asphaltMaps.normalMap,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughnessMap: asphaltMaps.roughnessMap,
+      roughness: 0.86,
+      metalness: 0.06,
+      envMapIntensity: 1.15,
+    });
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      map: terrainMaps.map,
+      normalMap: terrainMaps.normalMap,
+      normalScale: new THREE.Vector2(1.45, 1.45),
+      roughnessMap: terrainMaps.roughnessMap,
+      roughness: 0.94,
+      metalness: 0.0,
+    });
+
+    const rockMat = new THREE.MeshStandardMaterial({
+      color: '#9b8d7d',
+      roughness: 0.90,
+      metalness: 0.04,
+      flatShading: true,
+    });
+
+    const rubberMat = new THREE.MeshStandardMaterial({
+      color: '#1b2026',
+      roughness: 0.86,
+      metalness: 0.06,
+    });
+
+    const cabGlassMat = new THREE.MeshPhysicalMaterial({
+      color: '#113a5c',
+      roughness: 0.04,
+      metalness: 0.16,
+      ior: 1.52,
+      reflectivity: 1.0,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 2.15,
+    });
+
+    const amberBeaconMat = new THREE.MeshStandardMaterial({
+      color: '#f59e0b',
+      emissive: '#d97706',
+      emissiveIntensity: 0.62,
+      roughness: 0.22,
+      metalness: 0.1,
+    });
+
+    const headlightMat = new THREE.MeshStandardMaterial({
+      color: '#fff9e6',
+      emissive: '#fef0c7',
+      emissiveIntensity: 0.65,
+      roughness: 0.18,
+      metalness: 0.1,
+    });
+    this.headlightMat = headlightMat;
+
+    const taillightMat = new THREE.MeshStandardMaterial({
+      color: '#c92a2a',
+      emissive: '#dc2626',
+      emissiveIntensity: 0.48,
+      roughness: 0.25,
+    });
+    this.taillightMat = taillightMat;
+
+    const contactShadowMat = new THREE.MeshBasicMaterial({
+      map: contactShadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.72,
+    });
+
+    this.materialsToDispose.push(
+      graphiteMat,
+      machinedSteelMat,
+      bronzeBushingMat,
+      boltSteelMat,
+      tealMat,
+      yellowPaintMat,
+      hazardMat,
+      portalSignMat,
+      bridgeNameplateMat,
+      lampLensMat,
+      concreteMat,
+      concreteBallastMat,
+      asphaltMat,
+      terrainMat,
+      rockMat,
+      rubberMat,
+      cabGlassMat,
+      amberBeaconMat,
+      headlightMat,
+      taillightMat,
+      contactShadowMat
+    );
+
+    // 1. Contextual Gorge Environment (sunlit cumulus sky, stratified cliffs, abutments, river, boulders, pines)
+    this.gorgeEnv = createGorgeEnvironment({
+      concrete: concreteMat,
+      asphalt: asphaltMat,
+      terrain: terrainMat,
+      rock: rockMat,
+      graphiteSteel: graphiteMat,
+      hazardYellow: hazardMat,
+      waterNormal,
+    });
+    this.scene.add(this.gorgeEnv.group);
+
+    // 2. Mechanical Bearings (fixed pin left, roller expansion right with bronze collars) & Expansion Joints
+    const halfSpan = SPAN_LENGTH / 2;
+    const bearingMats = {
+      graphiteSteel: graphiteMat,
+      machinedSteel: machinedSteelMat,
+      accentTeal: tealMat,
+      bronzeBushing: bronzeBushingMat,
+    };
+
+    for (const pz of [-HALF_WIDTH, HALF_WIDTH]) {
+      const fixedBearing = createFixedPinBearing(bearingMats);
+      fixedBearing.position.set(-halfSpan, -0.61, pz);
+      this.scene.add(fixedBearing);
+
+      const roller = createRollerBearing(bearingMats);
+      roller.group.position.set(halfSpan, -0.61, pz);
+      this.scene.add(roller.group);
+      this.rollerBearings.push(roller);
+    }
+
+    for (const sx of [-halfSpan, halfSpan]) {
+      const joint = createExpansionJoint(BRIDGE_WIDTH - 0.55, machinedSteelMat);
+      joint.position.set(sx, 0.23, 0);
+      this.scene.add(joint);
+    }
+
+    // 3. Profiled ExtrudeGeometry H-beams and I-beams (with integrated web stiffeners on primary chords)
+    const beamGeos: Record<MemberCategory, THREE.BufferGeometry> = {
+      bottom_chord: createProfiledBeamUnitGeometry(0.42, 0.44, 0.068, 0.055, true),
+      top_chord: createProfiledBeamUnitGeometry(0.42, 0.42, 0.066, 0.052, true),
+      diagonal: createProfiledBeamUnitGeometry(0.32, 0.34, 0.054, 0.044, false),
+      floor_beam: createProfiledBeamUnitGeometry(0.30, 0.46, 0.058, 0.044, false),
+      top_strut: createProfiledBeamUnitGeometry(0.28, 0.28, 0.046, 0.038, false),
+      upper_bracing: createProfiledBeamUnitGeometry(0.18, 0.20, 0.036, 0.030, false),
+      lower_bracing: createProfiledBeamUnitGeometry(0.18, 0.20, 0.036, 0.030, false),
+      portal_strut: createProfiledBeamUnitGeometry(0.22, 0.24, 0.040, 0.034, false),
+    };
+    Object.values(beamGeos).forEach((g) => this.geometriesToDispose.push(g));
+
+    const categoryStyle = (
+      cat: MemberCategory
+    ): { maps: PBRMapSet; color: string; metal: number; rough: number; clearcoat: number } => {
+      switch (cat) {
+        case 'bottom_chord':
+        case 'top_chord':
+          return { maps: vermilionMaps, color: '#EC481C', metal: 0.86, rough: 0.34, clearcoat: 0.56 };
+        case 'diagonal':
+          return { maps: cobaltMaps, color: '#166CC2', metal: 0.86, rough: 0.32, clearcoat: 0.54 };
+        case 'upper_bracing':
+        case 'lower_bracing':
+        case 'top_strut':
+        case 'portal_strut':
+          return { maps: tealMaps, color: '#109A8E', metal: 0.85, rough: 0.34, clearcoat: 0.48 };
+        case 'floor_beam':
+          return { maps: graphiteMaps, color: '#313d48', metal: 0.84, rough: 0.36, clearcoat: 0.30 };
+      }
+    };
+
+    const bridgeGroup = new THREE.Group();
+    this.scene.add(bridgeGroup);
+
+    this.engine.members.forEach((member, idx) => {
+      const style = categoryStyle(member.category);
+      const mat = new THREE.MeshPhysicalMaterial({
+        color: '#ffffff',
+        map: style.maps.map,
+        normalMap: style.maps.normalMap,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughnessMap: style.maps.roughnessMap,
+        metalnessMap: style.maps.metalnessMap ?? null,
+        roughness: style.rough,
+        metalness: style.metal,
+        clearcoat: style.clearcoat,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 1.46,
+        emissive: new THREE.Color('#ff5e00'),
+        emissiveIntensity: 0,
+      });
+      this.materialsToDispose.push(mat);
+
+      const geo = beamGeos[member.category];
+      const mainMesh = new THREE.Mesh(geo, mat);
+      mainMesh.castShadow = true;
+      mainMesh.receiveShadow = true;
+      bridgeGroup.add(mainMesh);
+
+      const halfMeshA = new THREE.Mesh(geo, mat);
+      halfMeshA.castShadow = true;
+      halfMeshA.receiveShadow = true;
+      halfMeshA.visible = false;
+      bridgeGroup.add(halfMeshA);
+
+      const halfMeshB = new THREE.Mesh(geo, mat);
+      halfMeshB.castShadow = true;
+      halfMeshB.receiveShadow = true;
+      halfMeshB.visible = false;
+      bridgeGroup.add(halfMeshB);
+
+      this.memberVisuals.push({
+        memberIndex: idx,
+        category: member.category,
+        mainMesh,
+        halfMeshA,
+        halfMeshB,
+        material: mat,
+        baseColor: new THREE.Color(style.color),
+        baseMap: style.maps.map,
+        baseMetalnessMap: style.maps.metalnessMap ?? null,
+        baseMetalness: style.metal,
+        baseRoughness: style.rough,
+        baseClearcoat: style.clearcoat,
+      });
+    });
+
+    // 4. Gusset Plates (placas de unión) at every structural truss node + ~680 InstancedMesh Hex Bolts
+    const topGussetGeo = createGussetPlateGeometry(1.52, 1.06, 0.048, true);
+    const botGussetGeo = createGussetPlateGeometry(1.58, 1.12, 0.048, false);
+    const hexBoltGeo = createHexBoltGeometry();
+    this.geometriesToDispose.push(topGussetGeo, botGussetGeo, hexBoltGeo);
+
+    const botBoltPattern: Array<[number, number]> = [
+      [-0.58, -0.14],
+      [-0.34, -0.14],
+      [0.0, -0.14],
+      [0.34, -0.14],
+      [0.58, -0.14],
+      [-0.46, 0.08],
+      [-0.26, 0.30],
+      [0.0, 0.14],
+      [0.26, 0.30],
+      [0.46, 0.08],
+    ];
+    const topBoltPattern: Array<[number, number]> = botBoltPattern.map(([x, y]) => [x, -y]);
+
+    for (const node of this.engine.nodes) {
+      const isTop = node.tier === 'top';
+      const geo = isTop ? topGussetGeo : botGussetGeo;
+      const plateOffsetZ = 0.245;
+
+      const meshOuter = new THREE.Mesh(geo, graphiteMat);
+      meshOuter.castShadow = true;
+      meshOuter.receiveShadow = true;
+      bridgeGroup.add(meshOuter);
+
+      const meshInner = new THREE.Mesh(geo, graphiteMat);
+      meshInner.castShadow = true;
+      meshInner.receiveShadow = true;
+      bridgeGroup.add(meshInner);
+
+      this.gussetVisuals.push({ nodeId: node.id, meshOuter, meshInner, isTop });
+
+      const pattern = isTop ? topBoltPattern : botBoltPattern;
+      for (const [bx, by] of pattern) {
+        this.boltBindings.push({
+          nodeId: node.id,
+          localOffset: new THREE.Vector3(bx, by, plateOffsetZ + 0.025),
+          zSign: 1,
+        });
+        this.boltBindings.push({
+          nodeId: node.id,
+          localOffset: new THREE.Vector3(bx, by, -(plateOffsetZ + 0.025)),
+          zSign: -1,
+        });
+      }
+    }
+
+    this.boltInstanced = new THREE.InstancedMesh(hexBoltGeo, boltSteelMat, this.boltBindings.length);
+    this.boltInstanced.castShadow = false;
+    this.boltInstanced.receiveShadow = true;
+    this.boltInstanced.frustumCulled = false;
+    bridgeGroup.add(this.boltInstanced);
+
+    // 4b. Overhead Portal Clearance Signs ("ALT. MÁX. 4.8 m") at both entry portals
+    for (const portalIdx of [0, NUM_BAYS - 1]) {
+      const signGroup = createPortalClearanceSign(BRIDGE_WIDTH, portalSignMat, graphiteMat);
+      bridgeGroup.add(signGroup);
+      this.portalSigns.push({
+        leftNodeId: this.engine.topLeftIds[portalIdx],
+        rightNodeId: this.engine.topRightIds[portalIdx],
+        group: signGroup,
+      });
+    }
+
+    // 4c. Architectural Industrial Bridge Luminaires mounted symmetrically on top-chord nodes
+    for (const lampIdx of [1, 3, 4, 6]) {
+      const leftLamp = createBridgeLampPost(graphiteMat, lampLensMat, 1);
+      bridgeGroup.add(leftLamp);
+      this.lampPosts.push({ nodeId: this.engine.topLeftIds[lampIdx], group: leftLamp });
+
+      const rightLamp = createBridgeLampPost(graphiteMat, lampLensMat, -1);
+      bridgeGroup.add(rightLamp);
+      this.lampPosts.push({ nodeId: this.engine.topRightIds[lampIdx], group: rightLamp });
+    }
+
+    // 4d. Mid-span architectural steel identification plaques ("PUENTE WARREN · LUZ 48 m")
+    const rightPlaque = createMidSpanNameplate(bridgeNameplateMat, graphiteMat, 1);
+    bridgeGroup.add(rightPlaque);
+    this.nameplates.push({
+      nodeA: this.engine.topRightIds[3],
+      nodeB: this.engine.topRightIds[4],
+      zFacingSign: 1,
+      group: rightPlaque,
+    });
+
+    const leftPlaque = createMidSpanNameplate(bridgeNameplateMat, graphiteMat, -1);
+    bridgeGroup.add(leftPlaque);
+    this.nameplates.push({
+      nodeA: this.engine.topLeftIds[3],
+      nodeB: this.engine.topLeftIds[4],
+      zFacingSign: -1,
+      group: leftPlaque,
+    });
+
+    // 5. Articulated Asphalt Road Deck Bays + Longitudinal Stringers + Under-Deck Utility Conduits + Safety Guardrails
+    const deckWidth = BRIDGE_WIDTH - 0.62;
+    const deckSlabGeo = new THREE.BoxGeometry(BAY_LENGTH + 0.04, 0.24, deckWidth);
+    const stringerGeo = createProfiledBeamUnitGeometry(0.18, 0.28, 0.036, 0.028, false);
+    const conduitGeo = new THREE.CylinderGeometry(0.065, 0.065, BAY_LENGTH + 0.02, 8);
+    conduitGeo.rotateZ(Math.PI / 2);
+    const curbGeo = new THREE.BoxGeometry(BAY_LENGTH + 0.02, 0.22, 0.34);
+    const railTopGeo = new THREE.BoxGeometry(BAY_LENGTH + 0.01, 0.09, 0.07);
+    const railMidGeo = new THREE.BoxGeometry(BAY_LENGTH + 0.01, 0.14, 0.06);
+    const postGeo = new THREE.BoxGeometry(0.09, 0.96, 0.09);
+    this.geometriesToDispose.push(
+      deckSlabGeo,
+      stringerGeo,
+      conduitGeo,
+      curbGeo,
+      railTopGeo,
+      railMidGeo,
+      postGeo
+    );
+
+    for (let i = 0; i < NUM_BAYS; i++) {
+      const bayGroup = new THREE.Group();
+
+      const slab = new THREE.Mesh(deckSlabGeo, asphaltMat);
+      slab.position.y = 0.12;
+      slab.receiveShadow = true;
+      slab.castShadow = true;
+      bayGroup.add(slab);
+
+      for (const sz of [-2.4, -0.8, 0.8, 2.4]) {
+        const stringer = new THREE.Mesh(stringerGeo, graphiteMat);
+        stringer.rotation.y = Math.PI / 2;
+        stringer.scale.set(1, 1, BAY_LENGTH - 0.2);
+        stringer.position.set(0, -0.11, sz);
+        bayGroup.add(stringer);
+      }
+
+      // Twin industrial utility pipe conduits slung beneath floor stringers
+      for (const cz of [-1.55, 1.55]) {
+        const conduit = new THREE.Mesh(conduitGeo, tealMat);
+        conduit.position.set(0, -0.32, cz);
+        bayGroup.add(conduit);
+      }
+
+      for (const sideSign of [-1, 1]) {
+        const zCurb = sideSign * (deckWidth / 2 - 0.12);
+        const curb = new THREE.Mesh(curbGeo, concreteMat);
+        curb.position.set(0, 0.28, zCurb);
+        curb.receiveShadow = true;
+        bayGroup.add(curb);
+
+        const zRail = sideSign * (deckWidth / 2 - 0.06);
+        const topRail = new THREE.Mesh(railTopGeo, tealMat);
+        topRail.position.set(0, 1.12, zRail);
+        topRail.castShadow = true;
+        bayGroup.add(topRail);
+
+        const midRail = new THREE.Mesh(railMidGeo, hazardMat);
+        midRail.position.set(0, 0.72, zRail);
+        bayGroup.add(midRail);
+
+        for (const px of [-2.0, 0, 2.0]) {
+          const post = new THREE.Mesh(postGeo, graphiteMat);
+          post.position.set(px, 0.70, zRail);
+          post.castShadow = true;
+          bayGroup.add(post);
+        }
+      }
+
+      bridgeGroup.add(bayGroup);
+      this.deckBays.push({ bayIndex: i, group: bayGroup });
+    }
+
+    // 6. Heavy Industrial Ballast Test Truck
+    this.truck = createIndustrialTestTruck({
+      yellowPaint: yellowPaintMat,
+      hazardStripes: hazardMat,
+      graphiteSteel: graphiteMat,
+      machinedSteel: machinedSteelMat,
+      concreteBallast: concreteBallastMat,
+      rubberTire: rubberMat,
+      cabGlass: cabGlassMat,
+      amberBeacon: amberBeaconMat,
+      headlight: headlightMat,
+      taillight: taillightMat,
+      contactShadow: contactShadowMat,
+    });
+    this.truck.setLoadTons(this.state.loadTons);
+    this.scene.add(this.truck.group);
+  }
+
+  private buildAtmosphericAndFailureFX(): void {
+    // 1. Aerodynamic lateral wind streamline ribbons (42 instances in 1 draw call)
+    const streakCount = 42;
+    const streakGeo = new THREE.PlaneGeometry(4.4, 0.065);
+    this.windMat = new THREE.MeshBasicMaterial({
+      color: '#f4f9ff',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.geometriesToDispose.push(streakGeo);
+    this.materialsToDispose.push(this.windMat);
+
+    this.windInstanced = new THREE.InstancedMesh(streakGeo, this.windMat, streakCount);
+    this.windInstanced.frustumCulled = false;
+    this.windInstanced.visible = false;
+
+    for (let i = 0; i < streakCount; i++) {
+      const seed = (i + 1) * 19.37;
+      const frac = (n: number) => n - Math.floor(n);
+      this.windStreaks.push({
+        x: (frac(Math.sin(seed * 1.13) * 43758.5) - 0.5) * 48,
+        y: -1.5 + frac(Math.sin(seed * 2.41) * 43758.5) * 10.5,
+        z: (frac(Math.sin(seed * 3.79) * 43758.5) - 0.5) * 28,
+        speedMul: 0.78 + frac(Math.sin(seed * 4.17) * 43758.5) * 0.52,
+        phase: frac(Math.sin(seed * 5.23) * 43758.5) * Math.PI * 2,
+        lengthMul: 0.72 + frac(Math.sin(seed * 6.11) * 43758.5) * 0.65,
+      });
+    }
+    this.scene.add(this.windInstanced);
+
+    // 2. Pooled structural rupture sparks/shrapnel + exhaust wisps + water spray particles
+    const maxParticles = 210;
+    const positions = new Float32Array(maxParticles * 3);
+    const colors = new Float32Array(maxParticles * 3);
+    for (let i = 0; i < maxParticles; i++) {
+      positions[i * 3 + 1] = -999; // parked offscreen when inactive
+      this.particleSlots.push({
+        active: false,
+        life: 0,
+        maxLife: 1,
+        x: 0,
+        y: -999,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        r: 1,
+        g: 1,
+        b: 1,
+        gravity: -14,
+      });
+    }
+
+    const pGeo = new THREE.BufferGeometry();
+    this.particlePosAttr = new THREE.BufferAttribute(positions, 3);
+    this.particleColAttr = new THREE.BufferAttribute(colors, 3);
+    pGeo.setAttribute('position', this.particlePosAttr);
+    pGeo.setAttribute('color', this.particleColAttr);
+
+    const softTex = createSoftParticleTexture();
+    this.texturesToDispose.push(softTex);
+    const pMat = new THREE.PointsMaterial({
+      size: 0.64,
+      map: softTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    this.geometriesToDispose.push(pGeo);
+    this.materialsToDispose.push(pMat);
+
+    this.particlePoints = new THREE.Points(pGeo, pMat);
+    this.particlePoints.frustumCulled = false;
+    this.scene.add(this.particlePoints);
+
+    // 3. Expanding river water splash foam rings
+    const ringGeo = new THREE.RingGeometry(0.45, 0.82, 24);
+    ringGeo.rotateX(-Math.PI / 2);
+    this.geometriesToDispose.push(ringGeo);
+
+    for (let i = 0; i < 10; i++) {
+      const rMat = new THREE.MeshBasicMaterial({
+        color: '#e6f4f8',
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      this.materialsToDispose.push(rMat);
+      const mesh = new THREE.Mesh(ringGeo, rMat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.splashRings.push({
+        mesh,
+        material: rMat,
+        active: false,
+        life: 0,
+        maxLife: 1.4,
+      });
+    }
+
+    // 4. Dual InstancedMesh 3D Failure Debris System (tumbling metallic shards + volumetric concrete dust)
+    this.debrisSystem = new FailureDebrisSystem(260, 150);
+    this.scene.add(this.debrisSystem.group);
+  }
+
+  private spawnParticleBurst(
+    x: number,
+    y: number,
+    z: number,
+    count: number,
+    kind: 'rupture' | 'splash'
+  ): void {
+    let spawned = 0;
+    for (let i = 0; i < this.particleSlots.length && spawned < count; i++) {
+      const slot = this.particleSlots[i];
+      if (slot.active) continue;
+
+      const angle = (spawned / Math.max(1, count)) * Math.PI * 2 + Math.random() * 0.7;
+      slot.active = true;
+      slot.life = 0;
+      slot.x = x + (Math.random() - 0.5) * 0.35;
+      slot.y = y + (Math.random() - 0.5) * 0.25;
+      slot.z = z + (Math.random() - 0.5) * 0.35;
+
+      if (kind === 'rupture') {
+        const speed = 2.8 + Math.random() * 6.2;
+        const roll = spawned % 5;
+        const isHotSpark = roll <= 2;
+        const isDebris = roll === 3;
+        slot.maxLife = isHotSpark
+          ? 0.62 + Math.random() * 0.42
+          : isDebris
+          ? 0.85 + Math.random() * 0.45
+          : 1.05 + Math.random() * 0.55;
+        slot.vx = Math.cos(angle) * speed;
+        slot.vy = (isHotSpark ? 2.2 : 1.4) + Math.random() * 4.8;
+        slot.vz = Math.sin(angle) * speed;
+        slot.gravity = isHotSpark ? -14.8 : isDebris ? -18.0 : -3.2;
+        if (isHotSpark) {
+          slot.r = 1.0;
+          slot.g = 0.78 + Math.random() * 0.22;
+          slot.b = 0.22 + Math.random() * 0.18;
+        } else if (isDebris) {
+          // Sheared dark metallic rivet / paint chip shrapnel
+          slot.r = 0.34;
+          slot.g = 0.39;
+          slot.b = 0.45;
+        } else {
+          // Pale steel stress dust puff
+          slot.r = 0.90;
+          slot.g = 0.92;
+          slot.b = 0.95;
+        }
+      } else {
+        const speed = 1.4 + Math.random() * 3.4;
+        slot.maxLife = 0.75 + Math.random() * 0.55;
+        slot.vx = Math.cos(angle) * speed;
+        slot.vy = 3.2 + Math.random() * 4.6;
+        slot.vz = Math.sin(angle) * speed;
+        slot.gravity = -12.0;
+        slot.r = 0.86;
+        slot.g = 0.94;
+        slot.b = 0.98;
+      }
+      spawned++;
+    }
+  }
+
+  private spawnSplashRing(x: number, z: number): void {
+    for (const slot of this.splashRings) {
+      if (!slot.active) {
+        slot.active = true;
+        slot.life = 0;
+        slot.maxLife = 1.45;
+        slot.mesh.position.set(x, WATER_LEVEL_Y + 0.06, z);
+        slot.mesh.scale.set(1, 1, 1);
+        slot.material.opacity = 0.78;
+        slot.mesh.visible = true;
+        return;
+      }
+    }
+  }
+
+  private clearDynamicFX(): void {
+    const posArr = this.particlePosAttr.array as Float32Array;
+    for (let i = 0; i < this.particleSlots.length; i++) {
+      this.particleSlots[i].active = false;
+      posArr[i * 3 + 1] = -999;
+    }
+    this.particlePosAttr.needsUpdate = true;
+
+    for (const ring of this.splashRings) {
+      ring.active = false;
+      ring.mesh.visible = false;
+    }
+
+    this.debrisSystem.clear();
+  }
+
+  private spawnExhaustWisp(): void {
+    for (let i = 0; i < this.particleSlots.length; i++) {
+      const slot = this.particleSlots[i];
+      if (slot.active) continue;
+
+      _exhaustWorld.copy(_exhaustLocal).applyMatrix4(this.truck.group.matrixWorld);
+      const windPushZ = (this.state.windKmh / 140) * 3.8;
+      slot.active = true;
+      slot.life = 0;
+      slot.maxLife = 0.9 + Math.random() * 0.45;
+      slot.x = _exhaustWorld.x + (Math.random() - 0.5) * 0.08;
+      slot.y = _exhaustWorld.y + 0.05;
+      slot.z = _exhaustWorld.z + (Math.random() - 0.5) * 0.08;
+      slot.vx = -0.35 + (Math.random() - 0.5) * 0.28;
+      slot.vy = 1.25 + Math.random() * 0.55;
+      slot.vz = windPushZ + (Math.random() - 0.5) * 0.35;
+      slot.gravity = 0.25; // Warm exhaust rises softly
+      slot.r = 0.76;
+      slot.g = 0.79;
+      slot.b = 0.82;
+      return;
+    }
+  }
+
+  private updateAtmosphericAndFailureFX(dt: number): void {
+    // 1. Drain engine failure & splash event queues (synchronized InstancedMesh shards/concrete dust, sparks & spatial audio)
+    while (this.engine.pendingFailureEvents.length > 0) {
+      const ev = this.engine.pendingFailureEvents.shift()!;
+      this.latestFailureEventPos = { x: ev.x, y: ev.y, z: ev.z };
+      this.cameraShakeAmp = Math.min(0.24, this.cameraShakeAmp + 0.14);
+      this.spawnParticleBurst(ev.x, ev.y, ev.z, 26, 'rupture');
+      this.debrisSystem.spawnFailureBurst(ev.x, ev.y, ev.z, ev.mode, 1.15);
+      // Puff pulverized concrete dust off the abutment bearing seats when critical collapse initiates
+      if (!this.abutmentShockDustFired) {
+        this.abutmentShockDustFired = true;
+        const sideSign = ev.x >= 0 ? 1 : -1;
+        this.debrisSystem.spawnConcreteDustBurst(sideSign * (SPAN_LENGTH / 2 - 0.5), 0.1, -HALF_WIDTH, 10);
+        this.debrisSystem.spawnConcreteDustBurst(sideSign * (SPAN_LENGTH / 2 - 0.5), 0.1, HALF_WIDTH, 10);
+      }
+      this.audioEngine.triggerFailureSound(ev.x, ev.y, ev.z, ev.mode, this.currentTimeScale);
+    }
+    while (this.engine.pendingSplashEvents.length > 0) {
+      const sp = this.engine.pendingSplashEvents.shift()!;
+      this.spawnParticleBurst(sp.x, sp.y + 0.1, sp.z, 22, 'splash');
+      this.spawnSplashRing(sp.x, sp.z);
+      this.gorgeEnv.riverWater.spawnSplash(sp.x, sp.z, 1.45);
+      this.audioEngine.triggerSplashSound(sp.x, sp.z, this.currentTimeScale);
+    }
+
+    // Step 3D InstancedMesh tumbling metallic shards & expanding concrete dust clouds
+    this.debrisSystem.update(dt, this.state.windKmh, (ix, iz, energy) => {
+      this.gorgeEnv.riverWater.spawnSplash(ix, iz, energy * 0.72);
+      this.spawnParticleBurst(ix, WATER_LEVEL_Y + 0.12, iz, 7, 'splash');
+    });
+
+    // 1b. Subtle diesel exhaust wisps rising from cab stack when driving or heavily loaded
+    if (!this.engine.collapsed) {
+      const loadFactor = (this.state.loadTons - 5) / 145;
+      const exhaustRate = this.smoothedTruckSpeedMs > 0.25 ? 4.5 + loadFactor * 4.5 : 1.1 + loadFactor * 1.4;
+      this.exhaustSpawnTimer += dt * exhaustRate;
+      if (this.exhaustSpawnTimer >= 1.0) {
+        this.exhaustSpawnTimer = 0;
+        this.spawnExhaustWisp();
+      }
+    }
+
+    // 2. Update wind streamline ribbons when lateral wind > 25 km/h
+    const windRatio = Math.max(0, (this.state.windKmh - 25) / 115);
+    if (windRatio <= 0.005) {
+      this.windInstanced.visible = false;
+    } else {
+      this.windInstanced.visible = true;
+      this.windMat.opacity = 0.08 + windRatio * 0.34;
+      const baseSpeed = 8 + windRatio * 28;
+      const elapsed = this.engine.elapsed;
+
+      for (let i = 0; i < this.windStreaks.length; i++) {
+        const s = this.windStreaks[i];
+        s.z += baseSpeed * s.speedMul * dt;
+        if (s.z > 16) {
+          s.z -= 32;
+        }
+        const waveY = Math.sin(elapsed * 3.5 + s.phase + s.z * 0.2) * (0.12 + windRatio * 0.25);
+        _windPos.set(s.x, s.y + waveY, s.z);
+        _windScale.set(s.lengthMul * (0.8 + windRatio * 0.7), 1, 1);
+        _windMat.compose(_windPos, _windQuat, _windScale);
+        this.windInstanced.setMatrixAt(i, _windMat);
+      }
+      this.windInstanced.instanceMatrix.needsUpdate = true;
+    }
+
+    // 3. Step particle slots
+    let anyActiveParticles = false;
+    const posArr = this.particlePosAttr.array as Float32Array;
+    const colArr = this.particleColAttr.array as Float32Array;
+    for (let i = 0; i < this.particleSlots.length; i++) {
+      const p = this.particleSlots[i];
+      if (!p.active) continue;
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        p.active = false;
+        posArr[i * 3 + 1] = -999;
+        anyActiveParticles = true;
+        continue;
+      }
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      const fade = 1 - p.life / p.maxLife;
+      posArr[i * 3] = p.x;
+      posArr[i * 3 + 1] = p.y;
+      posArr[i * 3 + 2] = p.z;
+      colArr[i * 3] = p.r * fade;
+      colArr[i * 3 + 1] = p.g * fade;
+      colArr[i * 3 + 2] = p.b * fade;
+      anyActiveParticles = true;
+    }
+    if (anyActiveParticles) {
+      this.particlePosAttr.needsUpdate = true;
+      this.particleColAttr.needsUpdate = true;
+    }
+
+    // 4. Step expanding water splash rings
+    for (const ring of this.splashRings) {
+      if (!ring.active) continue;
+      ring.life += dt;
+      if (ring.life >= ring.maxLife) {
+        ring.active = false;
+        ring.mesh.visible = false;
+        continue;
+      }
+      const t = ring.life / ring.maxLife;
+      const scale = 1.0 + t * 6.5;
+      ring.mesh.scale.set(scale, 1, scale);
+      ring.material.opacity = (1 - t) * (1 - t) * 0.72;
+    }
+  }
+
+  public setAudioMuted(muted: boolean): void {
+    this.audioEngine.setMuted(muted);
+  }
+
+  public unlockAudio(): void {
+    this.audioEngine.unlock();
+  }
+
+  public isAudioReady(): boolean {
+    return this.audioEngine.isReady();
+  }
+
+  public updateState(next: Partial<SceneControlState>): void {
+    const prevLoad = this.state.loadTons;
+    const prevFollow = this.state.followTruck;
+    const prevSolar = this.state.solarHour;
+    this.state = { ...this.state, ...next };
+    if (next.loadTons !== undefined && next.loadTons !== prevLoad) {
+      this.truck.setLoadTons(this.state.loadTons);
+    }
+    if (next.solarHour !== undefined && next.solarHour !== prevSolar) {
+      this.state.solarHour = normalizeSolarHour(next.solarHour);
+      this.currentDayNight = evaluateDayNightCycle(this.state.solarHour);
+      this.applyDayNightLighting(this.currentDayNight);
+    }
+    if (next.followTruck !== undefined && next.followTruck !== prevFollow) {
+      if (next.followTruck) {
+        this.followCameraSettling = true;
+        this.overviewCameraSettling = false;
+      } else {
+        this.followCameraSettling = false;
+        this.overviewCameraSettling = true;
+      }
+    }
+  }
+
+  public resetBridge(): void {
+    this.engine.reset();
+    this.clearDynamicFX();
+    this.scenicFailure = createInitialScenicFailureState();
+    this.isFocusingFailure = false;
+    this.latestFailureEventPos = null;
+    this.cameraShakeAmp = 0;
+    this.abutmentShockDustFired = false;
+    this.currentTimeScale = 1.0;
+    this.isSlowMoActive = false;
+    for (const mv of this.memberVisuals) {
+      mv.material.emissiveIntensity = 0;
+    }
+    const tel = this.engine.solveStaticImmediate(this.state);
+    this.engine.pendingFailureEvents.length = 0;
+    this.engine.pendingSplashEvents.length = 0;
+    this.gorgeEnv.riverWater.clearRipples();
+    this.syncVisualsFromEngine(0.016);
+    if (!this.state.followTruck) {
+      this.overviewCameraSettling = true;
+    } else {
+      this.followCameraSettling = true;
+    }
+    this.onTelemetry({ ...tel, slowMoActive: false, timeScale: 1.0 });
+  }
+
+  private orientBeamBetween(
+    mesh: THREE.Mesh,
+    pA: THREE.Vector3,
+    pB: THREE.Vector3,
+    lengthScale = 1.0
+  ): void {
+    _mid.addVectors(pA, pB).multiplyScalar(0.5);
+    _dir.subVectors(pB, pA);
+    const len = Math.max(0.05, _dir.length());
+    _dir.divideScalar(len);
+
+    const refUp = Math.abs(_dir.y) > 0.92 ? _altUp : _up;
+    _side.crossVectors(refUp, _dir).normalize();
+    _orthoUp.crossVectors(_dir, _side).normalize();
+    _rotMat.makeBasis(_side, _orthoUp, _dir);
+
+    mesh.position.copy(_mid);
+    mesh.quaternion.setFromRotationMatrix(_rotMat);
+    mesh.scale.set(1, 1, len * lengthScale);
+  }
+
+  private computeStressColor(signedUtil: number, failed: boolean, out: THREE.Color): THREE.Color {
+    if (failed) {
+      return out.copy(COLOR_FAILED);
+    }
+    const rawMag = Math.min(1.15, Math.abs(signedUtil));
+    if (rawMag < 0.025) {
+      return out.copy(COLOR_NEUTRAL);
+    }
+    const mag = Math.pow(Math.min(1, rawMag), 0.58);
+    if (signedUtil > 0) {
+      if (mag < 0.5) {
+        return out.copy(COLOR_NEUTRAL).lerp(COLOR_TENSION_MID, mag / 0.5);
+      }
+      return out.copy(COLOR_TENSION_MID).lerp(COLOR_TENSION_HIGH, (mag - 0.5) / 0.5);
+    } else {
+      if (mag < 0.5) {
+        return out.copy(COLOR_NEUTRAL).lerp(COLOR_COMP_MID, mag / 0.5);
+      }
+      return out.copy(COLOR_COMP_MID).lerp(COLOR_COMP_HIGH, (mag - 0.5) / 0.5);
+    }
+  }
+
+  private syncVisualsFromEngine(dt: number): void {
+    const stressModeChanged = this.appliedStressMap !== this.state.stressMap;
+    this.appliedStressMap = this.state.stressMap;
+
+    // 1. Update every structural truss bar transform, buckling/fracture geometry, and paint/stress shading
+    let highestUtil = -1;
+    for (let i = 0; i < this.memberVisuals.length; i++) {
+      const mv = this.memberVisuals[i];
+      const m = this.engine.members[mv.memberIndex];
+      const a = this.engine.nodes[m.nodeA].pos;
+      const b = this.engine.nodes[m.nodeB].pos;
+      _vA.set(a.x, a.y, a.z);
+      _vB.set(b.x, b.y, b.z);
+
+      if (!m.failed && m.utilization > highestUtil) {
+        highestUtil = m.utilization;
+        this.peakStressPos.x = 0.5 * (a.x + b.x);
+        this.peakStressPos.y = 0.5 * (a.y + b.y);
+        this.peakStressPos.z = 0.5 * (a.z + b.z);
+      }
+
+      if (!m.failed) {
+        mv.mainMesh.visible = true;
+        mv.halfMeshA.visible = false;
+        mv.halfMeshB.visible = false;
+        this.orientBeamBetween(mv.mainMesh, _vA, _vB, 1.0);
+        // Subtle tactile steel strain micro-tremor when bar enters 85..100% elasto-plastic warning zone
+        if (m.utilization > 0.85 && !this.engine.collapsed) {
+          const strainAmp = Math.min(0.014, (m.utilization - 0.85) * 0.085);
+          const vib = Math.sin(this.engine.elapsed * 58 + i * 2.17) * strainAmp;
+          mv.mainMesh.position.y += vib;
+        }
+      } else {
+        mv.mainMesh.visible = false;
+        mv.halfMeshA.visible = true;
+        mv.halfMeshB.visible = true;
+
+        _mid.addVectors(_vA, _vB).multiplyScalar(0.5);
+        const prog = m.failureProgress;
+
+        if (m.failureMode === 'buckling') {
+          _dir.subVectors(_vB, _vA).normalize();
+          _side.crossVectors(_up, _dir);
+          if (_side.lengthSq() < 0.01) _side.set(0, 0, 1);
+          _side.normalize();
+          const bow = (0.38 + prog * 0.72) * m.buckleDir;
+          _mid.addScaledVector(_side, bow);
+          _mid.y -= prog * 0.18;
+
+          this.orientBeamBetween(mv.halfMeshA, _vA, _mid, 1.0);
+          this.orientBeamBetween(mv.halfMeshB, _mid, _vB, 1.0);
+        } else {
+          const gap = 0.16 + prog * 0.42;
+          const sag = prog * 0.48;
+          _dir.subVectors(_vB, _vA).normalize();
+
+          _endA.copy(_mid).addScaledVector(_dir, -gap);
+          _endA.y -= sag;
+          _endB.copy(_mid).addScaledVector(_dir, gap);
+          _endB.y -= sag * 0.85;
+
+          this.orientBeamBetween(mv.halfMeshA, _vA, _endA, 1.0);
+          this.orientBeamBetween(mv.halfMeshB, _endB, _vB, 1.0);
+        }
+      }
+
+      if (stressModeChanged) {
+        mv.material.map = this.state.stressMap ? null : mv.baseMap;
+        mv.material.metalnessMap = this.state.stressMap ? null : mv.baseMetalnessMap;
+        mv.material.metalness = this.state.stressMap ? 0.08 : mv.baseMetalness;
+        mv.material.roughness = this.state.stressMap ? 0.60 : mv.baseRoughness;
+        mv.material.clearcoat = this.state.stressMap ? 0.05 : mv.baseClearcoat;
+        mv.material.envMapIntensity = this.state.stressMap ? 0.42 : 1.46;
+        mv.material.needsUpdate = true;
+      }
+
+      if (this.state.stressMap) {
+        this.computeStressColor(m.signedUtilization, m.failed, _tmpColor);
+        mv.material.color.copy(_tmpColor);
+      } else {
+        mv.material.color.set('#ffffff');
+      }
+
+      // Dramatic hot stress/fracture emissive pulse right at rupture & during high plastic strain
+      if (m.failed) {
+        const flash = Math.max(0, 1 - m.failureProgress * 1.15);
+        mv.material.emissiveIntensity = flash * flash * 0.92;
+      } else if (m.utilization > 0.90 && !this.engine.collapsed) {
+        mv.material.emissiveIntensity = Math.min(0.32, (m.utilization - 0.90) * 3.0);
+      } else {
+        mv.material.emissiveIntensity = 0;
+      }
+    }
+
+    // 2. Update double gusset plates at all 34 nodes
+    const plateOffsetZ = 0.245;
+    for (const gv of this.gussetVisuals) {
+      const p = this.engine.nodes[gv.nodeId].pos;
+      const yShift = gv.isTop ? -0.14 : 0.14;
+      gv.meshOuter.position.set(p.x, p.y + yShift, p.z + plateOffsetZ);
+      gv.meshInner.position.set(p.x, p.y + yShift, p.z - plateOffsetZ);
+    }
+
+    // 3. Update all ~680 hexagonal bolts in one InstancedMesh draw call (zero GC)
+    for (let i = 0; i < this.boltBindings.length; i++) {
+      const bb = this.boltBindings[i];
+      const node = this.engine.nodes[bb.nodeId];
+      const yShift = node.tier === 'top' ? -0.14 : 0.14;
+      _boltPos.set(
+        node.pos.x + bb.localOffset.x,
+        node.pos.y + yShift + bb.localOffset.y,
+        node.pos.z + bb.localOffset.z
+      );
+      _boltMat.compose(_boltPos, bb.zSign > 0 ? _boltQuatPos : _boltQuatNeg, _unitScale);
+      this.boltInstanced.setMatrixAt(i, _boltMat);
+    }
+    this.boltInstanced.instanceMatrix.needsUpdate = true;
+
+    // 3b. Update overhead portal clearance signs anchored to top portal nodes
+    for (const ps of this.portalSigns) {
+      const pL = this.engine.nodes[ps.leftNodeId].pos;
+      const pR = this.engine.nodes[ps.rightNodeId].pos;
+      ps.group.position.set(0.5 * (pL.x + pR.x), 0.5 * (pL.y + pR.y), 0.5 * (pL.z + pR.z));
+      _side.set(pR.x - pL.x, pR.y - pL.y, pR.z - pL.z).normalize();
+      _dir.crossVectors(_up, _side).normalize();
+      _orthoUp.crossVectors(_side, _dir).normalize();
+      _rotMat.makeBasis(_dir, _orthoUp, _side);
+      ps.group.quaternion.setFromRotationMatrix(_rotMat);
+    }
+
+    // 3c. Update bridge luminaire lamp posts anchored to top-chord nodes
+    for (const lp of this.lampPosts) {
+      const p = this.engine.nodes[lp.nodeId].pos;
+      lp.group.position.set(p.x, p.y + 0.21, p.z);
+    }
+
+    // 3d. Update mid-span bridge nameplates anchored to center top-chord fascia
+    for (const np of this.nameplates) {
+      const pA = this.engine.nodes[np.nodeA].pos;
+      const pB = this.engine.nodes[np.nodeB].pos;
+      np.group.position.set(
+        0.5 * (pA.x + pB.x),
+        0.5 * (pA.y + pB.y) + 0.02,
+        0.5 * (pA.z + pB.z) + np.zFacingSign * 0.26
+      );
+      _dir.set(pB.x - pA.x, pB.y - pA.y, pB.z - pA.z).normalize();
+      _side.crossVectors(_dir, _up).normalize();
+      _orthoUp.crossVectors(_side, _dir).normalize();
+      _rotMat.makeBasis(_dir, _orthoUp, _side);
+      np.group.quaternion.setFromRotationMatrix(_rotMat);
+    }
+
+    // 4. Update the 8 articulated asphalt road deck bays & guardrails
+    for (const bay of this.deckBays) {
+      const idx = bay.bayIndex;
+      const pL0 = this.engine.nodes[this.engine.bottomLeftIds[idx]].pos;
+      const pR0 = this.engine.nodes[this.engine.bottomRightIds[idx]].pos;
+      const pL1 = this.engine.nodes[this.engine.bottomLeftIds[idx + 1]].pos;
+      const pR1 = this.engine.nodes[this.engine.bottomRightIds[idx + 1]].pos;
+
+      const cx = 0.25 * (pL0.x + pR0.x + pL1.x + pR1.x);
+      const cy = 0.25 * (pL0.y + pR0.y + pL1.y + pR1.y);
+      const cz = 0.25 * (pL0.z + pR0.z + pL1.z + pR1.z);
+
+      _dir.set(
+        0.5 * (pL1.x + pR1.x) - 0.5 * (pL0.x + pR0.x),
+        0.5 * (pL1.y + pR1.y) - 0.5 * (pL0.y + pR0.y),
+        0.5 * (pL1.z + pR1.z) - 0.5 * (pL0.z + pR0.z)
+      );
+      const bayLen = Math.max(0.5, _dir.length());
+      _dir.divideScalar(bayLen);
+
+      _side.set(
+        0.5 * (pR0.x + pR1.x) - 0.5 * (pL0.x + pL1.x),
+        0.5 * (pR0.y + pR1.y) - 0.5 * (pL0.y + pL1.y),
+        0.5 * (pR0.z + pR1.z) - 0.5 * (pL0.z + pL1.z)
+      ).normalize();
+
+      _orthoUp.crossVectors(_side, _dir).normalize();
+      _side.crossVectors(_dir, _orthoUp).normalize();
+
+      _rotMat.makeBasis(_dir, _orthoUp, _side);
+      bay.group.position.set(cx, cy, cz);
+      bay.group.quaternion.setFromRotationMatrix(_rotMat);
+    }
+
+    // 5. Animate roller bearing expansion carriage on right abutment
+    const shiftX = Math.max(-0.22, Math.min(0.22, this.engine.telemetry.rollerShiftX));
+    for (const rb of this.rollerBearings) {
+      rb.rollerCarriage.position.x = shiftX;
+      for (const r of rb.rollers) {
+        r.rotation.z = -shiftX / 0.105;
+      }
+    }
+
+    // 6. Position heavy industrial ballast truck smoothly on top of the asphalt deck + suspension & beacon kinematics
+    const deckSample = this.engine.sampleDeckTransform(this.state.loadPosition);
+    const deltaX = deckSample.x - this.lastTruckX;
+    this.lastTruckX = deckSample.x;
+    const rawSpeedMs = dt > 0.0005 ? Math.abs(deltaX) / dt : 0;
+    this.smoothedTruckSpeedMs = THREE.MathUtils.damp(
+      this.smoothedTruckSpeedMs,
+      this.engine.collapsed ? 0 : Math.min(10, rawSpeedMs),
+      10,
+      dt
+    );
+
+    if (Math.abs(deltaX) > 0.0001 && !this.engine.collapsed) {
+      this.truck.advanceWheels(deltaX);
+      const seamIdx = Math.floor((deckSample.x + 24) / 6.0);
+      if (this.lastTruckSeamIdx !== -999 && seamIdx !== this.lastTruckSeamIdx) {
+        const loadNorm = (this.state.loadTons - 5) / 145;
+        this.truck.triggerSuspensionBump(0.3 + loadNorm * 0.7);
+      }
+      this.lastTruckSeamIdx = seamIdx;
+    }
+
+    this.truck.group.position.set(deckSample.x, deckSample.y + 0.245, deckSample.z);
+    this.truck.group.rotation.set(deckSample.rollX, 0, deckSample.pitchZ);
+    this.truck.group.updateMatrixWorld(true);
+
+    const activeWarning =
+      this.state.isPlaying ||
+      this.engine.telemetry.status === 'Alerta' ||
+      this.engine.telemetry.status === 'Falla';
+    const engineVib = this.engine.collapsed ? 0 : 0.4 + Math.min(1, this.smoothedTruckSpeedMs / 4.5) * 0.8;
+    this.truck.updateDynamics(dt, this.engine.elapsed, activeWarning, engineVib);
+
+    // 7. Animate river reflections, day-night sky shader, atmospheric/debris FX & 3D spatial audio
+    this.gorgeEnv.update(this.engine.elapsed, this.state.windKmh, this.currentDayNight);
+    this.updateAtmosphericAndFailureFX(dt);
+    this.audioEngine.update(
+      dt,
+      {
+        windKmh: this.state.windKmh,
+        loadTons: this.state.loadTons,
+        truckSpeedMs: this.smoothedTruckSpeedMs,
+        maxStressPercent: this.engine.telemetry.maxStressPercent,
+        material: this.state.material,
+        collapsed: this.engine.collapsed,
+        elapsed: this.engine.elapsed,
+      },
+      deckSample.x,
+      this.peakStressPos,
+      this.currentTimeScale
+    );
+  }
+
+  /**
+   * Smoothly updates scenic failure-focus camera (timed, non-perpetual), load-tracking follow camera,
+   * or overview return on real-time dt (unaffected by physics slow-motion so orbiting stays buttery smooth).
+   */
+  private updateCameraTracking(realDt: number): void {
+    const dt = Math.min(0.1, realDt);
+
+    // 1. Highest priority: timed scenic failure close-up focusing directly on the fracture point (~3.8s)
+    if (this.isFocusingFailure) {
+      const goal = computeFailureFocusCameraGoal(
+        this.scenicFailure.focusPoint,
+        this.scenicFailure.elapsedReal,
+        this.camera.aspect,
+        this.camera.position.z
+      );
+
+      this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, goal.target.x, 8.5, dt);
+      this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, goal.target.y, 8.5, dt);
+      this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, goal.target.z, 8.5, dt);
+
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, goal.position.x, 7.2, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, goal.position.y, 7.2, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, goal.position.z, 7.2, dt);
+    } else if (this.state.followTruck) {
+      const goal = computeFollowCameraGoal(this.truck.group.position, this.camera.aspect);
+      _prevTarget.copy(this.controls.target);
+
+      this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, goal.target.x, 7.0, dt);
+      this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, goal.target.y, 7.0, dt);
+      this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, goal.target.z, 7.0, dt);
+
+      if (this.followCameraSettling) {
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, goal.position.x, 4.8, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, goal.position.y, 4.8, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, goal.position.z, 4.8, dt);
+
+        const distSq =
+          (this.camera.position.x - goal.position.x) ** 2 +
+          (this.camera.position.y - goal.position.y) ** 2 +
+          (this.camera.position.z - goal.position.z) ** 2;
+        if (distSq < 0.04) {
+          this.followCameraSettling = false;
+        }
+      } else {
+        // Preserve user's custom orbit angle & zoom while gliding seamlessly alongside the moving truck
+        _targetDelta.subVectors(this.controls.target, _prevTarget);
+        this.camera.position.add(_targetDelta);
+        if (this.camera.position.y < WATER_LEVEL_Y + 2.5) {
+          this.camera.position.y = WATER_LEVEL_Y + 2.5;
+        }
+      }
+    } else if (this.overviewCameraSettling) {
+      const isPortrait = this.camera.aspect < 0.85;
+      const isCompact = this.camera.aspect < 1.25;
+      const gx = isPortrait ? 55.0 : isCompact ? 34.0 : 32.5;
+      const gy = isPortrait ? 23.0 : isCompact ? 15.8 : 14.8;
+      const gz = isPortrait ? 74.0 : isCompact ? 46.5 : 41.5;
+      const ty = isPortrait ? -0.5 : isCompact ? 0.8 : 1.0;
+
+      this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, 0, 5.5, dt);
+      this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, ty, 5.5, dt);
+      this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, 0, 5.5, dt);
+
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, gx, 4.8, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, gy, 4.8, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, gz, 4.8, dt);
+
+      const distSq =
+        (this.camera.position.x - gx) ** 2 +
+        (this.camera.position.y - gy) ** 2 +
+        (this.camera.position.z - gz) ** 2;
+      if (distSq < 0.08) {
+        this.overviewCameraSettling = false;
+      }
+    }
+
+    // Subtle decaying tactile shock micro-shake right when a major structural member snaps
+    if (this.cameraShakeAmp > 0.002) {
+      const t = performance.now() * 0.055;
+      this.camera.position.x += Math.sin(t * 1.9) * this.cameraShakeAmp * 0.35;
+      this.camera.position.y += Math.cos(t * 2.3) * this.cameraShakeAmp * 0.42;
+      this.cameraShakeAmp *= Math.exp(-7.5 * dt);
+    } else {
+      this.cameraShakeAmp = 0;
+    }
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (gl && typeof gl.fenceSync === 'function') {
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (this.disposed || this.contextLost) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+        if (status === gl.UNSIGNALED) {
+          this.frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          this.frameId = window.setTimeout(cb, 80);
+        }
+      };
+      this.frameId = window.setTimeout(poll, 5);
+    } else {
+      this.frameId = window.setTimeout(cb, 90);
+    }
+  }
+
+  private tick = (): void => {
+    if (this.disposed || this.contextLost) return;
+
+    const now = performance.now();
+    const rawDt = Math.max(0.001, (now - this.lastTimeMs) / 1000);
+    this.lastTimeMs = now;
+    const clampedElapsed = Math.min(0.25, rawDt);
+
+    // Procedural day-night solar cycle progression (smooth warm dawn -> crisp day -> cool dusk -> night)
+    if (this.state.dayNightAuto) {
+      this.state.solarHour = normalizeSolarHour(
+        this.state.solarHour + Math.min(0.25, rawDt) * DEFAULT_CYCLE_HOURS_PER_SEC
+      );
+      this.currentDayNight = evaluateDayNightCycle(this.state.solarHour);
+      this.applyDayNightLighting(this.currentDayNight);
+    }
+
+    // Compute scenic, time-limited slow-motion & fracture-focus state (non-perpetual ~3.8s real-time showcase)
+    const pendingFailure =
+      this.engine.pendingFailureEvents.length > 0
+        ? this.engine.pendingFailureEvents[0]
+        : this.latestFailureEventPos;
+    const scenic = stepScenicFailure({
+      state: this.scenicFailure,
+      slowMoOnFailure: this.state.slowMoOnFailure,
+      status: this.engine.telemetry.status,
+      failedMembers: this.engine.telemetry.failedMembers,
+      collapsed: this.engine.collapsed,
+      maxStressPercent: this.engine.telemetry.maxStressPercent,
+      currentScale: this.currentTimeScale,
+      dt: Math.min(0.5, rawDt),
+      latestFailurePoint: pendingFailure,
+      fallbackFocusPoint: this.peakStressPos,
+    });
+    this.scenicFailure = scenic.nextState;
+    this.currentTimeScale = scenic.timeScale;
+    this.isSlowMoActive = scenic.isSlowMoActive;
+    this.isFocusingFailure = scenic.isFocusingFailure;
+    this.latestFailureEventPos = null;
+
+    if (scenic.justCompleted && !this.scenicFailure.userInterruptedCamera) {
+      if (this.state.followTruck) {
+        this.followCameraSettling = true;
+      } else {
+        this.overviewCameraSettling = true;
+      }
+    }
+
+    const simElapsed = clampedElapsed * this.currentTimeScale;
+
+    // Auto-drive truck across the bridge span when Play mode is active and bridge is intact
+    let truckSpeedMs = 0;
+    if (this.state.isPlaying && !this.engine.collapsed) {
+      const speedNormPerSec = 0.085; // ~11.7 seconds for full 48m crossing
+      truckSpeedMs = speedNormPerSec * SPAN_LENGTH * this.currentTimeScale;
+      let nextPos = this.state.loadPosition + this.playDirection * speedNormPerSec * simElapsed;
+      if (nextPos >= 0.96) {
+        nextPos = 0.96;
+        this.playDirection = -1;
+      } else if (nextPos <= 0.04) {
+        nextPos = 0.04;
+        this.playDirection = 1;
+      }
+      this.state.loadPosition = nextPos;
+    }
+
+    // Sub-step structural physics on scaled simElapsed so progressive fracture runs smoothly in slow-mo
+    const subSteps = Math.max(1, Math.ceil(simElapsed / 0.03));
+    const subDt = simElapsed / subSteps;
+    let telemetry = this.engine.telemetry;
+    const stepParams: SimulationParams = {
+      loadTons: this.state.loadTons,
+      loadPosition: this.state.loadPosition,
+      windKmh: this.state.windKmh,
+      material: this.state.material,
+      truckSpeedMs,
+    };
+    for (let s = 0; s < subSteps; s++) {
+      telemetry = this.engine.step(subDt, stepParams);
+    }
+
+    // Sync 3D meshes, bolts, signs, lamps, deck bays, bearings, truck, FX & audio
+    this.syncVisualsFromEngine(simElapsed);
+
+    // Update tracking camera & OrbitControls on full real-time elapsed so orbiting stays crisp during slow-mo
+    this.updateCameraTracking(clampedElapsed);
+    this.controls.update();
+    if (this.postProcessing) {
+      this.postProcessing.updateForLighting(this.currentDayNight, this.cameraShakeAmp * 0.55);
+      this.postProcessing.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+
+    // Throttle React telemetry + position slider updates to <= 10 Hz
+    if (now - this.lastHudUpdateMs >= 100) {
+      this.lastHudUpdateMs = now;
+      this.onTelemetry({
+        ...telemetry,
+        slowMoActive: this.isSlowMoActive,
+        timeScale: this.currentTimeScale,
+      });
+      if (this.state.isPlaying && !this.engine.collapsed) {
+        this.onPositionSync(this.state.loadPosition);
+      }
+      if (this.state.dayNightAuto && this.onSolarHourSync) {
+        this.onSolarHourSync(this.state.solarHour);
+      }
+    }
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private handleResize = (): void => {
+    if (this.disposed) return;
+    const width = this.container.clientWidth || window.innerWidth;
+    const height = this.container.clientHeight || window.innerHeight;
+    const isMobileViewport = Math.min(width, height) < 640;
+    const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, isMobileViewport ? 1.75 : 2);
+    this.applyResponsiveCamera(width, height, false);
+    this.renderer.setSize(width, height);
+    this.renderer.setPixelRatio(pr);
+    this.postProcessing?.setSize(width, height, pr);
+  };
+
+  private handleFirstGesture = (): void => {
+    this.audioEngine.unlock();
+  };
+
+  private handleControlsStart = (): void => {
+    // Never fight user manual orbiting or zooming — even during a scenic failure shot
+    this.followCameraSettling = false;
+    this.overviewCameraSettling = false;
+    if (this.scenicFailure.phase === 'active') {
+      this.scenicFailure.userInterruptedCamera = true;
+      this.isFocusingFailure = false;
+    }
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    this.onWebGLError?.('Se interrumpió el contexto gráfico WebGL. Restaurando escena…');
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.onWebGLError?.(null);
+    this.lastTimeMs = performance.now();
+    this.tick();
+  };
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleResize);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handleFirstGesture);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    this.controls.removeEventListener('start', this.handleControlsStart);
+    this.audioEngine.dispose();
+    this.debrisSystem.dispose();
+    this.gorgeEnv.riverWater.dispose();
+    this.postProcessing?.dispose();
+    this.controls.dispose();
+
+    this.geometriesToDispose.forEach((g) => g.dispose());
+    this.materialsToDispose.forEach((m) => m.dispose());
+    this.texturesToDispose.forEach((t) => t.dispose());
+    if (this.envTex) this.envTex.dispose();
+
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
