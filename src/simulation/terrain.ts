@@ -38,9 +38,11 @@ export function gorgeHeightAt(x: number, z: number): number {
     (Math.sin(x * 0.042 + 0.65) * Math.cos(z * 0.052) + 0.52) * 5.6 * roadClearance * bankFactor;
   const hill2 =
     Math.sin(x * 0.115 - z * 0.085) * 1.65 * roadClearance * Math.min(1, absX / 18);
+  const riverBankMask = Math.max(0, Math.min(1, (absX - 15.5) / 14.0));
   const farRidge =
     Math.max(0, (absZ - 34) * 0.22) *
-    (0.62 + 0.38 * Math.sin(x * 0.05 + z * 0.035) + 0.2 * Math.cos(x * 0.09));
+    (0.62 + 0.38 * Math.sin(x * 0.05 + z * 0.035) + 0.2 * Math.cos(x * 0.09)) *
+    riverBankMask;
 
   return baseH + hill1 + hill2 + farRidge;
 }

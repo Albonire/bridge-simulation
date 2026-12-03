@@ -516,7 +516,7 @@ export class BridgeSceneController {
     }
 
     // 3. Camera & Touch-Friendly OrbitControls with strict terrain-clearance guard
-    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 260);
+    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 360);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.065;
@@ -690,7 +690,12 @@ export class BridgeSceneController {
     this.sceneFog.near = this.currentDepthFog.near;
     this.sceneFog.far = this.currentDepthFog.far;
     if (this.scene.background instanceof THREE.Color) {
-      this.scene.background.setRGB(dn.fogColor.r, dn.fogColor.g, dn.fogColor.b);
+      this.scene.background.setRGB(
+        dn.fogColor.r,
+        dn.fogColor.g,
+        dn.fogColor.b,
+        THREE.SRGBColorSpace
+      );
     }
     this.renderer.toneMappingExposure = dn.exposure;
 
@@ -1861,6 +1866,7 @@ export class BridgeSceneController {
   public resetBridge(): void {
     this.engine.reset();
     this.clearDynamicFX();
+    this.clearInspection();
     this.scenicFailure = createInitialScenicFailureState();
     this.isFocusingFailure = false;
     this.latestFailureEventPos = null;
@@ -1868,8 +1874,17 @@ export class BridgeSceneController {
     this.abutmentShockDustFired = false;
     this.currentTimeScale = 1.0;
     this.isSlowMoActive = false;
+    this.playDirection = 1;
+    this.lastTruckSeamIdx = -999;
+    this.smoothedTruckSpeedMs = 0;
+    this.exhaustSpawnTimer = 0;
     this.lastNodePosChecksum = Number.NaN;
     this.shadowDirty = true;
+
+    this.truck.setLoadTons(this.state.loadTons);
+    this.currentDayNight = evaluateDayNightCycle(this.state.solarHour);
+    this.applyDayNightLighting(this.currentDayNight);
+
     for (const mv of this.memberVisuals) {
       mv.material.emissive.copy(COLOR_RUPTURE_EMISSIVE);
       mv.material.emissiveIntensity = 0;
@@ -1879,7 +1894,6 @@ export class BridgeSceneController {
     this.engine.pendingSplashEvents.length = 0;
     this.gorgeEnv.riverWater.clearRipples();
     this.syncVisualsFromEngine(0.016);
-    this.emitInspectionSnapshot();
     if (!this.state.followTruck) {
       this.overviewCameraSettling = true;
     } else {

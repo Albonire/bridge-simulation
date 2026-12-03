@@ -384,7 +384,8 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     depthWrite: false,
     fog: false,
   });
-  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(210, 26, 16), skyMat);
+  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(210, 32, 20), skyMat);
+  skyDome.frustumCulled = false;
   group.add(skyDome);
 
   // 2. Sculpted Lush Emerald Meadow Valley Terrain (210m × 185m) — vibrant greens, streamlined geometry
@@ -445,6 +446,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
   group.add(terrainMesh);
 
   // 3. Architectural Reinforced Concrete Abutments (estribos de concreto armado)
+  const abutmentGeosToDispose: THREE.BufferGeometry[] = [];
   const halfSpan = SPAN_LENGTH / 2;
   for (const sideSign of [-1, 1]) {
     const abutGroup = new THREE.Group();
@@ -518,6 +520,11 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       abutGroup.add(bollard);
     }
 
+    abutGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.geometry) {
+        abutmentGeosToDispose.push(obj.geometry);
+      }
+    });
     group.add(abutGroup);
   }
 
@@ -910,6 +917,8 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       metalness: 0.0,
       side: THREE.DoubleSide,
     });
+    envGeosToDispose.push(grassGeo);
+    envMatsToDispose.push(grassMat);
     grassMat.onBeforeCompile = (shader) => {
       shader.uniforms.uGrassTime = grassWindUniforms.uGrassTime;
       shader.uniforms.uGrassWind = grassWindUniforms.uGrassWind;
@@ -985,6 +994,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       roughness: 0.84,
       metalness: 0.0,
     });
+    envMatsToDispose.push(bushMat);
     const bushInst = new THREE.InstancedMesh(sharedShrubGeo, bushMat, bushSpots.length);
     bushInst.castShadow = true;
     bushInst.receiveShadow = true;
@@ -1018,6 +1028,8 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
       roughness: 0.56,
       metalness: 0.0,
     });
+    envGeosToDispose.push(flowerGeo);
+    envMatsToDispose.push(flowerMat);
     const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
     flowerInst.castShadow = false;
     flowerInst.receiveShadow = true;
@@ -1062,6 +1074,9 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     // Update 3D Gerstner river swells, Fresnel sky reflections & depth-based horizon fog
     riverWater.update(elapsed, windKmh, dayNight, depthFog);
 
+    // keep sky dome centered on camera so the far clip plane never slices it at any map pole
+    skyDome.position.copy(cameraPosition);
+
     // Drive real-time GLSL atmospheric sky shader from solar arc & day-night color temperature
     skyUniforms.uSunDir.value.set(
       dayNight.sunDirection.x,
@@ -1094,6 +1109,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
 
   const dispose = () => {
     riverWater.dispose();
+    abutmentGeosToDispose.forEach((g) => g.dispose());
     envGeosToDispose.forEach((g) => g.dispose());
     envMatsToDispose.forEach((m) => m.dispose());
   };

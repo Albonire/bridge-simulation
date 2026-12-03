@@ -6,7 +6,11 @@ import {
   ScreenAnchorPosition,
   computeClampedTooltipBox,
 } from './simulation/inspection';
-import { BridgeSceneController, TelemetryUpdate } from './three/BridgeSceneController';
+import {
+  BridgeSceneController,
+  SceneControlState,
+  TelemetryUpdate,
+} from './three/BridgeSceneController';
 import { TelemetryHud } from './components/TelemetryHud';
 import { ControlPanel } from './components/ControlPanel';
 import { InspectionTooltip3D } from './components/InspectionTooltip3D';
@@ -22,6 +26,20 @@ const INITIAL_TELEMETRY: TelemetryUpdate = {
   timeScale: 1.0,
 };
 
+const DEFAULT_SCENE_STATE: SceneControlState = {
+  loadTons: 45,
+  loadPosition: 0.42,
+  isPlaying: false,
+  windKmh: 20,
+  solarHour: DEFAULT_SOLAR_HOUR,
+  dayNightAuto: true,
+  material: 'a36',
+  stressMap: false,
+  followTruck: false,
+  slowMoOnFailure: true,
+  inspectMode: false,
+};
+
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<BridgeSceneController | null>(null);
@@ -30,16 +48,16 @@ export default function App() {
   const connectorDotRef = useRef<SVGCircleElement | null>(null);
   const latestAnchorRef = useRef<ScreenAnchorPosition | null>(null);
 
-  const [loadTons, setLoadTons] = useState<number>(45);
-  const [loadPosition, setLoadPosition] = useState<number>(0.42);
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [windKmh, setWindKmh] = useState<number>(20);
-  const [solarHour, setSolarHour] = useState<number>(DEFAULT_SOLAR_HOUR);
-  const [dayNightAuto, setDayNightAuto] = useState<boolean>(true);
-  const [material, setMaterial] = useState<MaterialId>('a36');
-  const [stressMap, setStressMap] = useState<boolean>(false);
-  const [followTruck, setFollowTruck] = useState<boolean>(false);
-  const [inspectMode, setInspectMode] = useState<boolean>(false);
+  const [loadTons, setLoadTons] = useState<number>(DEFAULT_SCENE_STATE.loadTons);
+  const [loadPosition, setLoadPosition] = useState<number>(DEFAULT_SCENE_STATE.loadPosition);
+  const [isPlaying, setIsPlaying] = useState<boolean>(DEFAULT_SCENE_STATE.isPlaying);
+  const [windKmh, setWindKmh] = useState<number>(DEFAULT_SCENE_STATE.windKmh);
+  const [solarHour, setSolarHour] = useState<number>(DEFAULT_SCENE_STATE.solarHour);
+  const [dayNightAuto, setDayNightAuto] = useState<boolean>(DEFAULT_SCENE_STATE.dayNightAuto);
+  const [material, setMaterial] = useState<MaterialId>(DEFAULT_SCENE_STATE.material);
+  const [stressMap, setStressMap] = useState<boolean>(DEFAULT_SCENE_STATE.stressMap);
+  const [followTruck, setFollowTruck] = useState<boolean>(DEFAULT_SCENE_STATE.followTruck);
+  const [inspectMode, setInspectMode] = useState<boolean>(DEFAULT_SCENE_STATE.inspectMode);
   const [inspectedElement, setInspectedElement] = useState<InspectedElementSnapshot | null>(null);
   const [audioMuted, setAudioMuted] = useState<boolean>(false);
   const [telemetry, setTelemetry] = useState<TelemetryUpdate>(INITIAL_TELEMETRY);
@@ -114,19 +132,7 @@ export default function App() {
     try {
       controller = new BridgeSceneController(
         mountEl,
-        {
-          loadTons: 45,
-          loadPosition: 0.42,
-          isPlaying: false,
-          windKmh: 20,
-          solarHour: DEFAULT_SOLAR_HOUR,
-          dayNightAuto: true,
-          material: 'a36',
-          stressMap: false,
-          followTruck: false,
-          slowMoOnFailure: true,
-          inspectMode: false,
-        },
+        { ...DEFAULT_SCENE_STATE },
         (nextTelemetry) => setTelemetry(nextTelemetry),
         (nextPos) => setLoadPosition(nextPos),
         (nextSolarHour) => setSolarHour(nextSolarHour),
@@ -240,8 +246,19 @@ export default function App() {
 
   const handleResetBridge = useCallback(() => {
     controllerRef.current?.unlockAudio();
-    setIsPlaying(false);
-    controllerRef.current?.updateState({ isPlaying: false });
+    setLoadTons(DEFAULT_SCENE_STATE.loadTons);
+    setLoadPosition(DEFAULT_SCENE_STATE.loadPosition);
+    setIsPlaying(DEFAULT_SCENE_STATE.isPlaying);
+    setWindKmh(DEFAULT_SCENE_STATE.windKmh);
+    setSolarHour(DEFAULT_SCENE_STATE.solarHour);
+    setDayNightAuto(DEFAULT_SCENE_STATE.dayNightAuto);
+    setMaterial(DEFAULT_SCENE_STATE.material);
+    setStressMap(DEFAULT_SCENE_STATE.stressMap);
+    setFollowTruck(DEFAULT_SCENE_STATE.followTruck);
+    setInspectMode(DEFAULT_SCENE_STATE.inspectMode);
+    setInspectedElement(null);
+    latestAnchorRef.current = null;
+    controllerRef.current?.updateState({ ...DEFAULT_SCENE_STATE });
     controllerRef.current?.resetBridge();
   }, []);
 

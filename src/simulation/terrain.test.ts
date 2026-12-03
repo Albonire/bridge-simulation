@@ -15,6 +15,10 @@ test('gorgeHeightAt forms deep river channel at center and elevated meadow hills
   assert.ok(riverBed < WATER_LEVEL_Y, `Riverbed (${riverBed}) must sit below water level`);
   assert.ok(Math.abs(roadApproach - -0.25) < 0.01, 'Road corridor should remain flat at -0.25m');
   assert.ok(sideHill > 2.5, `Side hills (${sideHill}) should rise smoothly above deck level`);
+  assert.ok(
+    gorgeHeightAt(0, 90) < WATER_LEVEL_Y && gorgeHeightAt(0, -90) < WATER_LEVEL_Y,
+    'River channel must stay submerged at both ±Z map ends'
+  );
 });
 
 test('enforceCameraBounds prevents camera from ever dipping beneath hillsides, river, or abutments', () => {

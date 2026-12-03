@@ -18,7 +18,7 @@ const DEPTH_FOG_SHADER = {
     tDiffuse: { value: null as THREE.Texture | null },
     tDepth: { value: null as THREE.DepthTexture | null },
     uCameraNear: { value: 0.25 },
-    uCameraFar: { value: 260.0 },
+    uCameraFar: { value: 360.0 },
     uFogNear: { value: 70.0 },
     uFogFar: { value: 124.0 },
     uFogColor: { value: new THREE.Color('#c8e4f7') },

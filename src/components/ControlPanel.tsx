@@ -170,8 +170,8 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           <button
             type="button"
             onClick={onResetBridge}
-            aria-label="Reiniciar puente"
-            title="Reiniciar puente"
+            aria-label="Reiniciar puente y parámetros"
+            title="Reiniciar puente y parámetros"
             className={`inline-flex min-h-[34px] sm:min-h-[30px] items-center gap-1 rounded-[3px] px-2.5 py-1 text-[12px] font-semibold whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1f5b8c] ${
               isFailed
                 ? 'bg-[#d94826] text-white hover:bg-[#be3c1d] shadow-xs'
