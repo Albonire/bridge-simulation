@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { selectVehicleLodLevel, VehicleLodLevel } from '../simulation/depthFogAndLod';
 
 export interface TruckMaterials {
   yellowPaint: THREE.MeshStandardMaterial;
@@ -17,103 +19,283 @@ export interface TruckMaterials {
 export interface TestTruckRig {
   group: THREE.Group;
   wheels: THREE.Object3D[];
-  ballastBlocks: THREE.Group[];
+  activeLodLevel: VehicleLodLevel;
   setLoadTons: (tons: number) => void;
   advanceWheels: (deltaDistanceMeters: number) => void;
   triggerSuspensionBump: (strength: number) => void;
   updateDynamics: (dt: number, elapsed: number, isActiveWarning: boolean, engineVibration: number) => void;
+  updateLOD: (cameraPosition: THREE.Vector3) => VehicleLodLevel;
+  dispose: () => void;
+}
+
+const _dummy = new THREE.Object3D();
+const _worldPos = new THREE.Vector3();
+
+/**
+ * Safely merges multiple positioned BufferGeometries into a single draw call,
+ * normalizing index & attribute layout and disposing intermediate clones.
+ */
+function mergePartGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const normalized = parts.map((raw) => {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    if (!g.attributes.normal) {
+      g.computeVertexNormals();
+    }
+    if (!g.attributes.uv) {
+      const count = g.attributes.position.count;
+      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+    }
+    // Strip extra attributes like tangent/color so mergeGeometries never fails
+    for (const attrName of Object.keys(g.attributes)) {
+      if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+        g.deleteAttribute(attrName);
+      }
+    }
+    raw.dispose();
+    return g;
+  });
+
+  const merged = mergeGeometries(normalized, false);
+  normalized.forEach((g) => g.dispose());
+  if (!merged) {
+    return new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  }
+  return merged;
+}
+
+function makeBox(
+  w: number,
+  h: number,
+  d: number,
+  x: number,
+  y: number,
+  z: number,
+  rx = 0,
+  ry = 0,
+  rz = 0
+): THREE.BufferGeometry {
+  const g = new THREE.BoxGeometry(w, h, d);
+  if (rx !== 0) g.rotateX(rx);
+  if (ry !== 0) g.rotateY(ry);
+  if (rz !== 0) g.rotateZ(rz);
+  g.translate(x, y, z);
+  return g;
+}
+
+function makeCyl(
+  rTop: number,
+  rBot: number,
+  len: number,
+  seg: number,
+  x: number,
+  y: number,
+  z: number,
+  rx = 0,
+  ry = 0,
+  rz = 0
+): THREE.BufferGeometry {
+  const g = new THREE.CylinderGeometry(rTop, rBot, len, seg);
+  if (rx !== 0) g.rotateX(rx);
+  if (ry !== 0) g.rotateY(ry);
+  if (rz !== 0) g.rotateZ(rz);
+  g.translate(x, y, z);
+  return g;
 }
 
 /**
- * High-detail heavy industrial 4-axle ballast test truck (camión de carga pesada) with:
- * - Separate sprung chassis + leaf-spring packs that compress realistically with ballast load (5..150 t)
- *   and bounce with damped suspension inertia over bridge deck seams
- * - Rotating/strobing amber warning beacons when crossing or under structural alert
- * - Wheel fenders, mudflaps, cab steps, grab rails, windshield wipers, tie-down straps, and 16 calibrated ballast blocks
- * Pivoted at bottom-center (y = 0 sits flush on top of asphalt deck), facing +X.
+ * Heavy industrial 4-axle ballast test truck (camión de carga pesada) with full 3-tier LOD
+ * management and merged static sub-assemblies:
+ * - LOD 0 (< 36m): Full close-up detail (beveled cab, grille slats, wipers, mirrors, beacons,
+ *   multi-part rotating wheels, instanced chamfered ballast blocks with hazard bands & lifting lugs)
+ * - LOD 1 (36m–68m): Streamlined overview assembly (simplified cab, 10-seg rotating wheels,
+ *   1-draw-call instanced ballast blocks — cuts draw calls & tris by >65%)
+ * - LOD 2 (>= 68m): Ultra-lightweight 4-mesh distant silhouette (cab, chassis/wheels, hazard trim,
+ *   dynamically scaled cargo volume)
+ * Pivoted at bottom-center (y = 0 sits flush on asphalt deck), facing +X.
  */
 export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
   const group = new THREE.Group();
   const sprungGroup = new THREE.Group();
   group.add(sprungGroup);
 
-  const wheels: THREE.Object3D[] = [];
-  const ballastBlocks: THREE.Group[] = [];
+  const geosToDispose: THREE.BufferGeometry[] = [];
+  const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+    geosToDispose.push(g);
+    return g;
+  };
 
-  // Ground contact shadow plane directly beneath chassis (y = 0.025 avoids Z-fighting)
-  const shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(10.8, 3.8), mats.contactShadow);
+  const lod0Sprung = new THREE.Group();
+  const lod1Sprung = new THREE.Group();
+  const lod2Sprung = new THREE.Group();
+  sprungGroup.add(lod0Sprung, lod1Sprung, lod2Sprung);
+
+  const lod0Unsprung = new THREE.Group();
+  const lod1Unsprung = new THREE.Group();
+  const lod2Unsprung = new THREE.Group();
+  group.add(lod0Unsprung, lod1Unsprung, lod2Unsprung);
+
+  const lod0Wheels: THREE.Object3D[] = [];
+  const lod1Wheels: THREE.Object3D[] = [];
+
+  // Shared ground contact shadow plane directly beneath chassis (y = 0.025 avoids Z-fighting)
+  const shadowPlane = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(10.8, 3.8)),
+    mats.contactShadow
+  );
   shadowPlane.rotation.x = -Math.PI / 2;
   shadowPlane.position.set(0, 0.025, 0);
   group.add(shadowPlane);
 
-  // 1. Heavy twin I-rail chassis frame (mounted on sprungGroup so suspension compresses!)
-  for (const sz of [-0.62, 0.62]) {
-    const rail = new THREE.Mesh(new THREE.BoxGeometry(9.2, 0.34, 0.16), mats.graphiteSteel);
-    rail.position.set(-0.1, 0.92, sz);
-    rail.castShadow = true;
-    rail.receiveShadow = true;
-    sprungGroup.add(rail);
-  }
+  const tireRadius = 0.56;
+  const axleConfigs = [
+    { x: 3.45, dual: false },
+    { x: -0.45, dual: true },
+    { x: -1.95, dual: true },
+    { x: -3.45, dual: true },
+  ];
 
-  // Flatbed steel deck platform with side rub rails
-  const bedPlatform = new THREE.Mesh(new THREE.BoxGeometry(6.48, 0.20, 2.68), mats.graphiteSteel);
-  bedPlatform.position.set(-1.35, 1.18, 0);
-  bedPlatform.castShadow = true;
-  bedPlatform.receiveShadow = true;
-  sprungGroup.add(bedPlatform);
-
-  // Yellow/black hazard perimeter rub rails on flatbed
-  for (const sz of [-1.35, 1.35]) {
-    const sideTrim = new THREE.Mesh(new THREE.BoxGeometry(6.50, 0.16, 0.05), mats.hazardStripes);
-    sideTrim.position.set(-1.35, 1.18, sz);
-    sprungGroup.add(sideTrim);
-
-    // Heavy steel rear tridem wheel fenders & mudflaps
-    const fender = new THREE.Mesh(new THREE.BoxGeometry(4.15, 0.08, 0.52), mats.graphiteSteel);
-    fender.position.set(-1.95, 1.12, sz * 0.85);
-    sprungGroup.add(fender);
-
-    const mudflap = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.56, 0.54), mats.rubberTire);
-    mudflap.position.set(-4.18, 0.68, sz * 0.84);
-    sprungGroup.add(mudflap);
-  }
-
-  // Rear hazard underrun bumper + twin taillights
-  const rearBumper = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.32, 2.68), mats.hazardStripes);
-  rearBumper.position.set(-4.62, 0.86, 0);
-  rearBumper.castShadow = true;
-  sprungGroup.add(rearBumper);
-
-  for (const sz of [-1.05, 1.05]) {
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.14, 0.28), mats.taillight);
-    tail.position.set(-4.72, 0.88, sz);
-    sprungGroup.add(tail);
-  }
-
-  // Under-chassis cylindrical diesel & pneumatic brake tanks
-  const tankGeo = new THREE.CylinderGeometry(0.24, 0.24, 1.25, 16);
-  tankGeo.rotateZ(Math.PI / 2);
-  for (const sz of [-0.98, 0.98]) {
-    const tank = new THREE.Mesh(tankGeo, mats.machinedSteel);
-    tank.position.set(1.2, 0.78, sz);
-    tank.castShadow = true;
-    sprungGroup.add(tank);
-
-    for (const sx of [0.85, 1.55]) {
-      const strap = new THREE.Mesh(new THREE.CylinderGeometry(0.252, 0.252, 0.06, 16), mats.graphiteSteel);
-      strap.rotation.z = Math.PI / 2;
-      strap.position.set(sx, 0.78, sz);
-      sprungGroup.add(strap);
+  // Ballast block grid slots (16 slots: 2 layers × 2 rows × 4 columns)
+  const blockW = 1.34;
+  const blockH = 0.66;
+  const blockD = 1.06;
+  const colOrder = [1, 2, 0, 3];
+  const colXs = [-3.65, -2.18, -0.71, 0.76];
+  const rowZs = [-0.62, 0.62];
+  const ballastSlots: Array<{ x: number; y: number; z: number }> = [];
+  for (let layer = 0; layer < 2; layer++) {
+    for (const cIdx of colOrder) {
+      for (const rz of rowZs) {
+        ballastSlots.push({
+          x: colXs[cIdx],
+          y: 1.28 + blockH * 0.5 + layer * (blockH + 0.03),
+          z: rz,
+        });
+      }
     }
   }
 
-  // Heavy headache rack / cab protection bulkhead behind cab
-  const bulkhead = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.78, 2.54), mats.graphiteSteel);
-  bulkhead.position.set(1.88, 2.06, 0);
-  bulkhead.castShadow = true;
-  sprungGroup.add(bulkhead);
+  // ============================================================================
+  // LOD 0 — HIGH DETAIL (Close-up & Follow-Truck Camera, < 36m)
+  // Static parts merged by material to slash draw calls from ~165 down to ~18!
+  // ============================================================================
+  const lod0GraphiteParts: THREE.BufferGeometry[] = [
+    makeBox(9.2, 0.34, 0.16, -0.1, 0.92, -0.62),
+    makeBox(9.2, 0.34, 0.16, -0.1, 0.92, 0.62),
+    makeBox(6.48, 0.20, 2.68, -1.35, 1.18, 0),
+    makeBox(4.15, 0.08, 0.52, -1.95, 1.12, -1.35 * 0.85),
+    makeBox(4.15, 0.08, 0.52, -1.95, 1.12, 1.35 * 0.85),
+    makeBox(0.18, 1.78, 2.54, 1.88, 2.06, 0),
+    makeBox(0.08, 0.74, 1.56, 4.56, 1.54, 0),
+    makeBox(0.32, 0.08, 2.38, 3.48, 3.06, 0, 0, 0, -0.18),
+    makeBox(0.03, 0.46, 0.03, 3.64, 2.38, -0.42, 0.22, 0, 0.29),
+    makeBox(0.03, 0.46, 0.03, 3.64, 2.38, 0.42, 0.22, 0, 0.29),
+    makeBox(0.08, 0.44, 0.18, 3.26, 2.50, -1.21 * 1.18),
+    makeBox(0.08, 0.44, 0.18, 3.26, 2.50, 1.21 * 1.18),
+    makeCyl(0.105, 0.105, 1.15, 10, 2.02, 2.08, -1.28),
+    makeBox(0.18, 0.07, 1.48, 2.72, 3.12, 0),
+  ];
+  for (const sz of [-0.98, 0.98]) {
+    for (const sx of [0.85, 1.55]) {
+      lod0GraphiteParts.push(makeCyl(0.252, 0.252, 0.06, 12, sx, 0.78, sz, 0, 0, Math.PI / 2));
+    }
+  }
+  const lod0GraphiteMesh = new THREE.Mesh(
+    trackGeo(mergePartGeometries(lod0GraphiteParts)),
+    mats.graphiteSteel
+  );
+  lod0GraphiteMesh.castShadow = true;
+  lod0GraphiteMesh.receiveShadow = true;
+  lod0Sprung.add(lod0GraphiteMesh);
 
-  // 2. Industrial Yellow Cab (Extruded chamfered heavy-truck profile)
+  // Merged machined chrome trim (grille slats, fuel tanks, steps, grab handles, exhaust stack)
+  const lod0ChromeParts: THREE.BufferGeometry[] = [
+    makeCyl(0.24, 0.24, 1.25, 14, 1.2, 0.78, -0.98, 0, 0, Math.PI / 2),
+    makeCyl(0.24, 0.24, 1.25, 14, 1.2, 0.78, 0.98, 0, 0, Math.PI / 2),
+    makeCyl(0.075, 0.075, 2.55, 10, 2.02, 2.42, -1.28),
+    makeBox(0.68, 0.06, 0.22, 2.65, 0.72, -1.21 * 1.04),
+    makeBox(0.68, 0.06, 0.22, 2.65, 0.72, 1.21 * 1.04),
+    makeCyl(0.022, 0.022, 0.68, 7, 2.24, 1.88, -1.21 * 1.04),
+    makeCyl(0.022, 0.022, 0.68, 7, 2.24, 1.88, 1.21 * 1.04),
+  ];
+  for (let i = 0; i < 5; i++) {
+    lod0ChromeParts.push(makeBox(0.10, 0.04, 1.44, 4.58, 1.26 + i * 0.14, 0));
+  }
+  const lod0ChromeMesh = new THREE.Mesh(
+    trackGeo(mergePartGeometries(lod0ChromeParts)),
+    mats.machinedSteel
+  );
+  lod0ChromeMesh.castShadow = true;
+  lod0Sprung.add(lod0ChromeMesh);
+
+  // Merged hazard bumpers & rub rails
+  const lod0HazardMesh = new THREE.Mesh(
+    trackGeo(
+      mergePartGeometries([
+        makeBox(6.50, 0.16, 0.05, -1.35, 1.18, -1.35),
+        makeBox(6.50, 0.16, 0.05, -1.35, 1.18, 1.35),
+        makeBox(0.18, 0.32, 2.68, -4.62, 0.86, 0),
+        makeBox(0.28, 0.34, 2.68, 4.64, 0.92, 0),
+      ])
+    ),
+    mats.hazardStripes
+  );
+  lod0HazardMesh.castShadow = true;
+  lod0Sprung.add(lod0HazardMesh);
+
+  // Merged mudflaps
+  const lod0FlapsMesh = new THREE.Mesh(
+    trackGeo(
+      mergePartGeometries([
+        makeBox(0.04, 0.56, 0.54, -4.18, 0.68, -1.35 * 0.84),
+        makeBox(0.04, 0.56, 0.54, -4.18, 0.68, 1.35 * 0.84),
+      ])
+    ),
+    mats.rubberTire
+  );
+  lod0Sprung.add(lod0FlapsMesh);
+
+  // Merged lights & amber roof beacons
+  lod0Sprung.add(
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeBox(0.08, 0.18, 0.30, 4.56, 1.28, -0.95),
+          makeBox(0.08, 0.18, 0.30, 4.56, 1.28, 0.95),
+        ])
+      ),
+      mats.headlight
+    ),
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeBox(0.06, 0.14, 0.28, -4.72, 0.88, -1.05),
+          makeBox(0.06, 0.14, 0.28, -4.72, 0.88, 1.05),
+        ])
+      ),
+      mats.taillight
+    ),
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeCyl(0.09, 0.11, 0.16, 10, 2.72, 3.22, -0.62),
+          makeCyl(0.09, 0.11, 0.16, 10, 2.72, 3.22, 0.62),
+        ])
+      ),
+      mats.amberBeacon
+    ),
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeBox(0.12, 0.78, 2.02, 3.49, 2.57, 0, 0, 0, 0.29),
+          makeBox(1.02, 0.72, 0.06, 2.74, 2.56, -1.21),
+          makeBox(1.02, 0.72, 0.06, 2.74, 2.56, 1.21),
+        ])
+      ),
+      mats.cabGlass
+    )
+  );
+
+  // Beveled industrial yellow cab (LOD 0 hero cab)
   const cabShape = new THREE.Shape();
   cabShape.moveTo(0, 0);
   cabShape.lineTo(1.72, 0);
@@ -125,164 +307,66 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
   cabShape.lineTo(0, 1.92);
   cabShape.closePath();
 
-  const cabGeo = new THREE.ExtrudeGeometry(cabShape, {
-    depth: 2.34,
-    steps: 1,
-    bevelEnabled: true,
-    bevelThickness: 0.06,
-    bevelSize: 0.05,
-    bevelSegments: 2,
-  });
+  const cabGeo = trackGeo(
+    new THREE.ExtrudeGeometry(cabShape, {
+      depth: 2.34,
+      steps: 1,
+      bevelEnabled: true,
+      bevelThickness: 0.06,
+      bevelSize: 0.05,
+      bevelSegments: 2,
+    })
+  );
   cabGeo.translate(0, 0, -1.17);
-  const cabMesh = new THREE.Mesh(cabGeo, mats.yellowPaint);
-  cabMesh.position.set(2.05, 1.05, 0);
-  cabMesh.castShadow = true;
-  cabMesh.receiveShadow = true;
-  sprungGroup.add(cabMesh);
+  const cabMesh0 = new THREE.Mesh(cabGeo, mats.yellowPaint);
+  cabMesh0.position.set(2.05, 1.05, 0);
+  cabMesh0.castShadow = true;
+  cabMesh0.receiveShadow = true;
+  lod0Sprung.add(cabMesh0);
 
-  // Front radiator grille, chrome slats & industrial sun visor over windshield
-  const grille = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.74, 1.56), mats.graphiteSteel);
-  grille.position.set(4.56, 1.54, 0);
-  sprungGroup.add(grille);
-
-  for (let i = 0; i < 5; i++) {
-    const slat = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.04, 1.44), mats.machinedSteel);
-    slat.position.set(4.58, 1.26 + i * 0.14, 0);
-    sprungGroup.add(slat);
-  }
-
-  const sunVisor = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.08, 2.38), mats.graphiteSteel);
-  sunVisor.position.set(3.48, 3.06, 0);
-  sunVisor.rotation.z = -0.18;
-  sprungGroup.add(sunVisor);
-
-  // Front heavy hazard bumper + headlights
-  const frontBumper = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.34, 2.68), mats.hazardStripes);
-  frontBumper.position.set(4.64, 0.92, 0);
-  frontBumper.castShadow = true;
-  sprungGroup.add(frontBumper);
-
-  for (const sz of [-0.95, 0.95]) {
-    const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.18, 0.30), mats.headlight);
-    lamp.position.set(4.56, 1.28, sz);
-    sprungGroup.add(lamp);
-  }
-
-  // Windshield, wipers, side windows, entry steps & grab rails
-  const windshield = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.78, 2.02), mats.cabGlass);
-  windshield.position.set(3.49, 2.57, 0);
-  windshield.rotation.z = 0.29;
-  sprungGroup.add(windshield);
-
-  for (const wz of [-0.42, 0.42]) {
-    const wiper = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.46, 0.03), mats.graphiteSteel);
-    wiper.position.set(3.64, 2.38, wz);
-    wiper.rotation.set(0.22, 0, 0.29);
-    sprungGroup.add(wiper);
-  }
-
-  for (const sz of [-1.21, 1.21]) {
-    const sideWin = new THREE.Mesh(new THREE.BoxGeometry(1.02, 0.72, 0.06), mats.cabGlass);
-    sideWin.position.set(2.74, 2.56, sz);
-    sprungGroup.add(sideWin);
-
-    const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.44, 0.18), mats.graphiteSteel);
-    mirror.position.set(3.26, 2.50, sz * 1.18);
-    sprungGroup.add(mirror);
-
-    const step = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.06, 0.22), mats.machinedSteel);
-    step.position.set(2.65, 0.72, sz * 1.04);
-    sprungGroup.add(step);
-
-    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.68, 8), mats.machinedSteel);
-    handle.position.set(2.24, 1.88, sz * 1.04);
-    sprungGroup.add(handle);
-  }
-
-  // Vertical chrome exhaust stack + perforated heat shield
-  const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 2.55, 12), mats.machinedSteel);
-  exhaust.position.set(2.02, 2.42, -1.28);
-  exhaust.castShadow = true;
-  sprungGroup.add(exhaust);
-
-  const heatShield = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.105, 1.15, 12), mats.graphiteSteel);
-  heatShield.position.set(2.02, 2.08, -1.28);
-  sprungGroup.add(heatShield);
-
-  // Twin amber safety roof beacons mounted on roof light bar
-  const lightBar = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.07, 1.48), mats.graphiteSteel);
-  lightBar.position.set(2.72, 3.12, 0);
-  sprungGroup.add(lightBar);
-
-  const beaconGeo = new THREE.CylinderGeometry(0.09, 0.11, 0.16, 12);
-  for (const sz of [-0.62, 0.62]) {
-    const beacon = new THREE.Mesh(beaconGeo, mats.amberBeacon);
-    beacon.position.set(2.72, 3.22, sz);
-    sprungGroup.add(beacon);
-  }
-
-  // 3. Four heavy unsprung axles + leaf-spring suspension packs (remain grounded flush on asphalt)
-  const axleConfigs = [
-    { x: 3.45, dual: false },
-    { x: -0.45, dual: true },
-    { x: -1.95, dual: true },
-    { x: -3.45, dual: true },
-  ];
-
-  const tireRadius = 0.56;
-  const singleTireGeo = new THREE.CylinderGeometry(tireRadius, tireRadius, 0.34, 24);
-  singleTireGeo.rotateX(Math.PI / 2);
-  const rimGeo = new THREE.CylinderGeometry(0.30, 0.30, 0.36, 14);
-  rimGeo.rotateX(Math.PI / 2);
-  const hubGeo = new THREE.CylinderGeometry(0.13, 0.15, 0.40, 8);
-  hubGeo.rotateX(Math.PI / 2);
-  const axleShaftGeo = new THREE.CylinderGeometry(0.11, 0.11, 2.24, 10);
-  axleShaftGeo.rotateX(Math.PI / 2);
-  const leafSpringGeo = new THREE.BoxGeometry(1.12, 0.14, 0.12);
-
+  // LOD 0 Unsprung static axles + leaf springs (merged into 1 draw call)
+  const lod0AxleStaticParts: THREE.BufferGeometry[] = [];
   for (const cfg of axleConfigs) {
-    const shaft = new THREE.Mesh(axleShaftGeo, mats.graphiteSteel);
-    shaft.position.set(cfg.x, tireRadius, 0);
-    group.add(shaft);
+    lod0AxleStaticParts.push(makeCyl(0.11, 0.11, 2.24, 9, cfg.x, tireRadius, 0, Math.PI / 2, 0, 0));
+    lod0AxleStaticParts.push(makeBox(1.12, 0.14, 0.12, cfg.x, tireRadius + 0.16, -0.62));
+    lod0AxleStaticParts.push(makeBox(1.12, 0.14, 0.12, cfg.x, tireRadius + 0.16, 0.62));
+  }
+  lod0Unsprung.add(
+    new THREE.Mesh(trackGeo(mergePartGeometries(lod0AxleStaticParts)), mats.graphiteSteel)
+  );
 
-    // Steel leaf-spring suspension packs bridging axle to frame rails
-    for (const sz of [-0.62, 0.62]) {
-      const springPack = new THREE.Mesh(leafSpringGeo, mats.graphiteSteel);
-      springPack.position.set(cfg.x, tireRadius + 0.16, sz);
-      group.add(springPack);
-    }
-
+  // LOD 0 Rotating wheel assemblies (merged per-axle rubber + rim + hub = 3 meshes per axle instead of 10)
+  for (const cfg of axleConfigs) {
     const wheelGroup = new THREE.Group();
     wheelGroup.position.set(cfg.x, tireRadius, 0);
 
+    const tireParts: THREE.BufferGeometry[] = [];
+    const rimParts: THREE.BufferGeometry[] = [];
+    const hubParts: THREE.BufferGeometry[] = [];
     for (const sideSign of [-1, 1]) {
       const zOffsets = cfg.dual ? [sideSign * 0.94, sideSign * 1.32] : [sideSign * 1.12];
       for (const zOff of zOffsets) {
-        const tire = new THREE.Mesh(singleTireGeo, mats.rubberTire);
-        tire.position.z = zOff;
-        tire.castShadow = true;
-        tire.receiveShadow = true;
-        wheelGroup.add(tire);
-
-        const rim = new THREE.Mesh(rimGeo, mats.machinedSteel);
-        rim.position.z = zOff;
-        wheelGroup.add(rim);
+        tireParts.push(makeCyl(tireRadius, tireRadius, 0.34, 20, 0, 0, zOff, Math.PI / 2, 0, 0));
+        rimParts.push(makeCyl(0.30, 0.30, 0.36, 12, 0, 0, zOff, Math.PI / 2, 0, 0));
       }
-
-      const hub = new THREE.Mesh(hubGeo, mats.yellowPaint);
-      hub.position.z = sideSign * (cfg.dual ? 1.33 : 1.13);
-      wheelGroup.add(hub);
+      hubParts.push(
+        makeCyl(0.13, 0.15, 0.40, 8, 0, 0, sideSign * (cfg.dual ? 1.33 : 1.13), Math.PI / 2, 0, 0)
+      );
     }
 
-    group.add(wheelGroup);
-    wheels.push(wheelGroup);
+    const tiresMesh = new THREE.Mesh(trackGeo(mergePartGeometries(tireParts)), mats.rubberTire);
+    tiresMesh.castShadow = true;
+    tiresMesh.receiveShadow = true;
+    wheelGroup.add(
+      tiresMesh,
+      new THREE.Mesh(trackGeo(mergePartGeometries(rimParts)), mats.machinedSteel),
+      new THREE.Mesh(trackGeo(mergePartGeometries(hubParts)), mats.yellowPaint)
+    );
+    lod0Unsprung.add(wheelGroup);
+    lod0Wheels.push(wheelGroup);
   }
 
-  // 4. Modular calibrated ballast weight blocks (16 slots: 2 layers × 2 rows × 4 columns) + tie-down straps
-  const blockW = 1.34;
-  const blockH = 0.66;
-  const blockD = 1.06;
-
+  // LOD 0 Instanced Ballast Blocks (3 InstancedMeshes total instead of 80 separate meshes!)
   const blkShape = new THREE.Shape();
   const bw = blockW / 2;
   const bh = blockH / 2;
@@ -297,62 +381,192 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
   blkShape.lineTo(-bw, -bh + ch);
   blkShape.closePath();
 
-  const blockBodyGeo = new THREE.ExtrudeGeometry(blkShape, {
-    depth: blockD - 0.08,
-    bevelEnabled: true,
-    bevelThickness: 0.04,
-    bevelSize: 0.04,
-    bevelSegments: 2,
-  });
-  blockBodyGeo.translate(0, 0, -(blockD - 0.08) / 2);
+  const blockBodyGeo0 = trackGeo(
+    new THREE.ExtrudeGeometry(blkShape, {
+      depth: blockD - 0.08,
+      bevelEnabled: true,
+      bevelThickness: 0.04,
+      bevelSize: 0.04,
+      bevelSegments: 2,
+    })
+  );
+  blockBodyGeo0.translate(0, 0, -(blockD - 0.08) / 2);
 
-  const bandGeo = new THREE.BoxGeometry(blockW + 0.02, 0.12, blockD + 0.02);
-  const strapGeo = new THREE.BoxGeometry(0.08, blockH + 0.03, blockD + 0.04);
-  const lugGeo = new THREE.TorusGeometry(0.085, 0.024, 8, 12, Math.PI);
+  const blockBandGeo0 = trackGeo(makeBox(blockW + 0.02, 0.12, blockD + 0.02, 0, -blockH * 0.22, 0));
+  const lugL = new THREE.TorusGeometry(0.085, 0.024, 6, 10, Math.PI);
+  lugL.translate(-0.36, blockH * 0.5, 0);
+  const lugR = new THREE.TorusGeometry(0.085, 0.024, 6, 10, Math.PI);
+  lugR.translate(0.36, blockH * 0.5, 0);
+  const blockStrapGeo0 = trackGeo(
+    mergePartGeometries([makeBox(0.08, blockH + 0.03, blockD + 0.04, 0, 0, 0), lugL, lugR])
+  );
 
-  const colOrder = [1, 2, 0, 3];
-  const colXs = [-3.65, -2.18, -0.71, 0.76];
-  const rowZs = [-0.62, 0.62];
+  const ballastBodyInst0 = new THREE.InstancedMesh(blockBodyGeo0, mats.concreteBallast, ballastSlots.length);
+  ballastBodyInst0.castShadow = true;
+  ballastBodyInst0.receiveShadow = true;
+  const ballastBandInst0 = new THREE.InstancedMesh(blockBandGeo0, mats.hazardStripes, ballastSlots.length);
+  const ballastStrapInst0 = new THREE.InstancedMesh(blockStrapGeo0, mats.graphiteSteel, ballastSlots.length);
+  lod0Sprung.add(ballastBodyInst0, ballastBandInst0, ballastStrapInst0);
 
-  for (let layer = 0; layer < 2; layer++) {
-    for (const cIdx of colOrder) {
-      for (const rz of rowZs) {
-        const blkGroup = new THREE.Group();
-        const body = new THREE.Mesh(blockBodyGeo, mats.concreteBallast);
-        body.castShadow = true;
-        body.receiveShadow = true;
-        blkGroup.add(body);
+  // ============================================================================
+  // LOD 1 — MEDIUM DETAIL (Standard Overview Distance, 36m–68m: ~9 draw calls!)
+  // ============================================================================
+  const lod1CabMesh = new THREE.Mesh(
+    trackGeo(
+      mergePartGeometries([
+        makeBox(1.52, 1.98, 2.38, 2.82, 2.04, 0), // Main cab box
+        makeBox(1.06, 0.96, 2.26, 3.98, 1.54, 0), // Engine hood
+      ])
+    ),
+    mats.yellowPaint
+  );
+  lod1CabMesh.castShadow = true;
+  lod1CabMesh.receiveShadow = true;
+  lod1Sprung.add(lod1CabMesh);
 
-        const band = new THREE.Mesh(bandGeo, mats.hazardStripes);
-        band.position.y = -blockH * 0.22;
-        blkGroup.add(band);
+  const lod1ChassisMesh = new THREE.Mesh(
+    trackGeo(
+      mergePartGeometries([
+        makeBox(9.1, 0.40, 1.52, -0.1, 0.94, 0),
+        makeBox(6.48, 0.22, 2.68, -1.35, 1.18, 0),
+        makeBox(0.18, 1.75, 2.52, 1.88, 2.05, 0),
+        makeBox(0.08, 0.72, 1.54, 4.54, 1.54, 0),
+      ])
+    ),
+    mats.graphiteSteel
+  );
+  lod1ChassisMesh.castShadow = true;
+  lod1ChassisMesh.receiveShadow = true;
+  lod1Sprung.add(lod1ChassisMesh);
 
-        const strap = new THREE.Mesh(strapGeo, mats.graphiteSteel);
-        blkGroup.add(strap);
+  const lod1HazardMesh = new THREE.Mesh(
+    trackGeo(
+      mergePartGeometries([
+        makeBox(6.50, 0.16, 2.74, -1.35, 1.18, 0),
+        makeBox(0.28, 0.34, 2.68, 4.64, 0.92, 0),
+        makeBox(0.18, 0.32, 2.68, -4.62, 0.86, 0),
+      ])
+    ),
+    mats.hazardStripes
+  );
+  lod1Sprung.add(lod1HazardMesh);
 
-        for (const lx of [-0.36, 0.36]) {
-          const lug = new THREE.Mesh(lugGeo, mats.graphiteSteel);
-          lug.position.set(lx, blockH * 0.5, 0);
-          blkGroup.add(lug);
-        }
+  lod1Sprung.add(
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeBox(0.12, 0.76, 2.02, 3.56, 2.56, 0),
+          makeBox(0.98, 0.70, 2.44, 2.76, 2.56, 0),
+        ])
+      ),
+      mats.cabGlass
+    ),
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeCyl(0.09, 0.11, 0.16, 7, 2.72, 3.16, -0.62),
+          makeCyl(0.09, 0.11, 0.16, 7, 2.72, 3.16, 0.62),
+        ])
+      ),
+      mats.amberBeacon
+    ),
+    new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeBox(0.08, 0.18, 0.30, 4.54, 1.28, -0.95),
+          makeBox(0.08, 0.18, 0.30, 4.54, 1.28, 0.95),
+        ])
+      ),
+      mats.headlight
+    )
+  );
 
-        blkGroup.position.set(colXs[cIdx], 1.28 + blockH * 0.5 + layer * (blockH + 0.03), rz);
-        sprungGroup.add(blkGroup);
-        ballastBlocks.push(blkGroup);
-      }
-    }
+  // LOD 1 simplified rotating axles (10-segment solid dual/single cylinders, 1 mesh per axle)
+  for (const cfg of axleConfigs) {
+    const wheelGroup = new THREE.Group();
+    wheelGroup.position.set(cfg.x, tireRadius, 0);
+    const tireW = cfg.dual ? 0.72 : 0.36;
+    const zCenter = cfg.dual ? 1.13 : 1.12;
+    const mesh = new THREE.Mesh(
+      trackGeo(
+        mergePartGeometries([
+          makeCyl(tireRadius, tireRadius, tireW, 10, 0, 0, -zCenter, Math.PI / 2, 0, 0),
+          makeCyl(tireRadius, tireRadius, tireW, 10, 0, 0, zCenter, Math.PI / 2, 0, 0),
+        ])
+      ),
+      mats.rubberTire
+    );
+    mesh.castShadow = true;
+    wheelGroup.add(mesh);
+    lod1Unsprung.add(wheelGroup);
+    lod1Wheels.push(wheelGroup);
   }
 
-  // Suspension spring-damper kinematic state
+  // LOD 1 single InstancedMesh for all 16 simplified ballast blocks
+  const blockGeo1 = trackGeo(new THREE.BoxGeometry(blockW, blockH, blockD));
+  const ballastInst1 = new THREE.InstancedMesh(blockGeo1, mats.concreteBallast, ballastSlots.length);
+  ballastInst1.castShadow = true;
+  ballastInst1.receiveShadow = true;
+  lod1Sprung.add(ballastInst1);
+
+  // ============================================================================
+  // LOD 2 — LOW DETAIL SILHOUETTE (Distant / Portrait Wide View, >= 68m: 4 draw calls!)
+  // ============================================================================
+  const lod2CabMesh = new THREE.Mesh(
+    trackGeo(
+      mergePartGeometries([
+        makeBox(2.45, 1.85, 2.38, 3.25, 1.98, 0),
+      ])
+    ),
+    mats.yellowPaint
+  );
+  lod2CabMesh.castShadow = false;
+  lod2Sprung.add(lod2CabMesh);
+
+  const lod2BaseParts: THREE.BufferGeometry[] = [
+    makeBox(9.3, 0.56, 2.64, -0.05, 1.02, 0),
+  ];
+  for (const cfg of axleConfigs) {
+    lod2BaseParts.push(makeBox(1.06, 1.06, 2.66, cfg.x, tireRadius, 0));
+  }
+  const lod2BaseMesh = new THREE.Mesh(trackGeo(mergePartGeometries(lod2BaseParts)), mats.graphiteSteel);
+  lod2Unsprung.add(lod2BaseMesh);
+
+  const lod2GlassMesh = new THREE.Mesh(
+    trackGeo(makeBox(1.0, 0.72, 2.42, 3.42, 2.52, 0)),
+    mats.cabGlass
+  );
+  lod2Sprung.add(lod2GlassMesh);
+
+  const lod2CargoMesh = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(5.85, 1.32, 2.30)),
+    mats.concreteBallast
+  );
+  lod2CargoMesh.position.set(-1.45, 1.94, 0);
+  lod2Sprung.add(lod2CargoMesh);
+
+  // ============================================================================
+  // Kinematics, Load Scaling, and Distance-Based LOD Switching
+  // ============================================================================
   let targetSagY = 0;
   let targetRearPitch = 0;
   let currentBounceY = 0;
   let bounceVelY = 0;
+  let activeLodLevel: VehicleLodLevel = 1;
+
+  const applyLodVisibility = (level: VehicleLodLevel) => {
+    activeLodLevel = level;
+    lod0Sprung.visible = level === 0;
+    lod0Unsprung.visible = level === 0;
+    lod1Sprung.visible = level === 1;
+    lod1Unsprung.visible = level === 1;
+    lod2Sprung.visible = level === 2;
+    lod2Unsprung.visible = level === 2;
+  };
 
   const setLoadTons = (tons: number) => {
     const clamped = Math.max(5, Math.min(150, tons));
     const loadNorm = (clamped - 5) / 145;
-    // Heavy ballast compresses chassis suspension up to 13 cm & pitches slightly nose-up
     const nextSag = -loadNorm * 0.13;
     if (Math.abs(nextSag - targetSagY) > 0.008) {
       bounceVelY += (nextSag - targetSagY) * 2.2;
@@ -360,30 +574,51 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
     targetSagY = nextSag;
     targetRearPitch = loadNorm * 0.016;
 
-    const exactCount = 1 + loadNorm * (ballastBlocks.length - 1);
+    const exactCount = 1 + loadNorm * (ballastSlots.length - 1);
     const fullCount = Math.floor(exactCount);
     const partial = exactCount - fullCount;
 
-    for (let i = 0; i < ballastBlocks.length; i++) {
-      const blk = ballastBlocks[i];
+    let visibleCount = 0;
+    for (let i = 0; i < ballastSlots.length; i++) {
+      const slot = ballastSlots[i];
+      let sy = 0;
       if (i < fullCount) {
-        blk.visible = true;
-        blk.scale.set(1, 1, 1);
+        sy = 1;
       } else if (i === fullCount && partial > 0.08) {
-        blk.visible = true;
-        const s = 0.55 + partial * 0.45;
-        blk.scale.set(1, s, 1);
-      } else {
-        blk.visible = false;
+        sy = 0.55 + partial * 0.45;
+      }
+      if (sy > 0) {
+        _dummy.position.set(slot.x, slot.y - blockH * 0.5 * (1 - sy), slot.z);
+        _dummy.rotation.set(0, 0, 0);
+        _dummy.scale.set(1, sy, 1);
+        _dummy.updateMatrix();
+        ballastBodyInst0.setMatrixAt(visibleCount, _dummy.matrix);
+        ballastBandInst0.setMatrixAt(visibleCount, _dummy.matrix);
+        ballastStrapInst0.setMatrixAt(visibleCount, _dummy.matrix);
+        ballastInst1.setMatrixAt(visibleCount, _dummy.matrix);
+        visibleCount++;
       }
     }
+
+    ballastBodyInst0.count = visibleCount;
+    ballastBandInst0.count = visibleCount;
+    ballastStrapInst0.count = visibleCount;
+    ballastInst1.count = visibleCount;
+    ballastBodyInst0.instanceMatrix.needsUpdate = true;
+    ballastBandInst0.instanceMatrix.needsUpdate = true;
+    ballastStrapInst0.instanceMatrix.needsUpdate = true;
+    ballastInst1.instanceMatrix.needsUpdate = true;
+
+    // Scale LOD 2 single cargo silhouette proportionally to load tons
+    const cargoHeightScale = 0.25 + loadNorm * 0.75;
+    lod2CargoMesh.scale.set(0.45 + loadNorm * 0.55, cargoHeightScale, 1);
+    lod2CargoMesh.position.y = 1.28 + 0.66 * cargoHeightScale;
   };
 
   const advanceWheels = (deltaDistanceMeters: number) => {
     const angleDelta = -deltaDistanceMeters / tireRadius;
-    for (const w of wheels) {
-      w.rotation.z += angleDelta;
-    }
+    for (const w of lod0Wheels) w.rotation.z += angleDelta;
+    for (const w of lod1Wheels) w.rotation.z += angleDelta;
   };
 
   const triggerSuspensionBump = (strength: number) => {
@@ -396,7 +631,6 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
     isActiveWarning: boolean,
     engineVibration: number
   ) => {
-    // Second-order damped leaf-spring suspension solver
     const clampedDt = Math.min(0.05, dt);
     const springK = 52;
     const dampC = 9.2;
@@ -404,7 +638,6 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
     bounceVelY += accel * clampedDt;
     currentBounceY += bounceVelY * clampedDt;
 
-    // Subtle diesel engine idle/rolling micro-rumble on cab/chassis
     const rumble = Math.sin(elapsed * 42) * 0.0022 * engineVibration;
     sprungGroup.position.y = currentBounceY + rumble;
     sprungGroup.rotation.z = THREE.MathUtils.damp(
@@ -414,7 +647,6 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
       clampedDt
     );
 
-    // Amber safety warning beacons pulse brightly when driving or under structural Alert/Failure
     if (isActiveWarning) {
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 11.5);
       mats.amberBeacon.emissiveIntensity = 0.45 + pulse * 1.45;
@@ -423,18 +655,37 @@ export function createIndustrialTestTruck(mats: TruckMaterials): TestTruckRig {
     }
   };
 
+  const updateLOD = (cameraPosition: THREE.Vector3): VehicleLodLevel => {
+    group.getWorldPosition(_worldPos);
+    const dist = cameraPosition.distanceTo(_worldPos);
+    const nextLevel = selectVehicleLodLevel(dist);
+    if (nextLevel !== activeLodLevel) {
+      applyLodVisibility(nextLevel);
+    }
+    return activeLodLevel;
+  };
+
+  const dispose = () => {
+    geosToDispose.forEach((g) => g.dispose());
+  };
+
   setLoadTons(45);
   currentBounceY = targetSagY;
   sprungGroup.position.y = currentBounceY;
   sprungGroup.rotation.z = targetRearPitch;
+  applyLodVisibility(1);
 
   return {
     group,
-    wheels,
-    ballastBlocks,
+    wheels: lod0Wheels,
+    get activeLodLevel() {
+      return activeLodLevel;
+    },
     setLoadTons,
     advanceWheels,
     triggerSuspensionBump,
     updateDynamics,
+    updateLOD,
+    dispose,
   };
 }

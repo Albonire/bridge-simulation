@@ -1,10 +1,12 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   SPAN_LENGTH,
   BRIDGE_WIDTH,
   WATER_LEVEL_Y,
 } from '../simulation/trussEngine';
 import { DayNightLightingState } from '../simulation/dayNightCycle';
+import { classifyTreeLod, DepthFogParams } from '../simulation/depthFogAndLod';
 import { gorgeHeightAt } from '../simulation/terrain';
 import { createRiverWaterSystem, RiverWaterSystem } from './riverWater';
 
@@ -21,7 +23,14 @@ export interface EnvironmentMaterials {
 export interface GorgeEnvironment {
   group: THREE.Group;
   riverWater: RiverWaterSystem;
-  update: (elapsed: number, windKmh: number, dayNight: DayNightLightingState) => void;
+  update: (
+    elapsed: number,
+    windKmh: number,
+    dayNight: DayNightLightingState,
+    depthFog: DepthFogParams,
+    cameraPosition: THREE.Vector3
+  ) => void;
+  dispose: () => void;
 }
 
 function seededRand(seed: number): number {
@@ -138,6 +147,119 @@ function createLeafyShrubGeometry(): THREE.BufferGeometry {
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  return geo;
+}
+
+/**
+ * Builds a single merged multi-tier spruce crown geometry (with vertical vertex shading),
+ * collapsing 5 separate InstancedMesh draw calls into ONE draw call per LOD tier.
+ */
+function createMergedPineCrownGeometry(
+  tiers: Array<{ r: number; h: number; y: number; shade: number }>,
+  radialSegments: number
+): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = tiers.map((tier, tIdx) => {
+    const raw = new THREE.ConeGeometry(tier.r, tier.h, radialSegments);
+    raw.rotateY(tIdx * 0.45);
+    raw.translate(0, tier.y, 0);
+    const g = raw.toNonIndexed();
+    raw.dispose();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    const count = g.attributes.position.count;
+    const cols = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      cols[i * 3] = 0.82 * tier.shade;
+      cols[i * 3 + 1] = 1.12 * tier.shade;
+      cols[i * 3 + 2] = 0.78 * tier.shade;
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    if (g.attributes.uv) g.deleteAttribute('uv');
+    return g;
+  });
+
+  const merged = mergeGeometries(parts, false);
+  parts.forEach((p) => p.dispose());
+  return merged ?? new THREE.ConeGeometry(1.5, 4.5, radialSegments);
+}
+
+/**
+ * Builds an ultra-lightweight crossed silhouette impostor card for distant LOD 2 trees:
+ * - Conical spruces use a pointed 2-tier evergreen outline (zero chopped flat tops)
+ * - Broadleaf trees use a smooth 8-vertex rounded dome canopy silhouette (zero blocky rectangles)
+ */
+function createTreeImpostorCardGeometry(width: number, height: number, isConical: boolean): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+  let vOff = 0;
+
+  for (let plane = 0; plane < 2; plane++) {
+    const ang = plane * (Math.PI * 0.5);
+    const cx = Math.cos(ang);
+    const cz = Math.sin(ang);
+    const nx = -cz;
+    const nz = cx;
+    const halfW = width * 0.5;
+
+    if (isConical) {
+      // Pointed alpine pine silhouette (base + mid bough waist + sharp tip)
+      const baseY = 0.85;
+      const midY = baseY + (height - baseY) * 0.46;
+      const midW = halfW * 0.62;
+      const pts: Array<[number, number, number]> = [
+        [-halfW, baseY, 0.76],
+        [halfW, baseY, 0.76],
+        [-midW, midY, 0.94],
+        [midW, midY, 0.94],
+        [0, height, 1.12],
+      ];
+      for (const [r, y, s] of pts) {
+        positions.push(cx * r, y, cz * r);
+        normals.push(nx, 0.35, nz);
+        colors.push(0.84 * s, 1.08 * s, 0.80 * s);
+      }
+      indices.push(
+        vOff + 0, vOff + 1, vOff + 2,
+        vOff + 1, vOff + 3, vOff + 2,
+        vOff + 2, vOff + 3, vOff + 4
+      );
+      vOff += 5;
+    } else {
+      // Smooth 8-sided rounded canopy dome centered above trunk (zero boxy edges in fog)
+      const centerY = 1.6 + (height - 1.6) * 0.52;
+      const rx = halfW * 0.92;
+      const ry = (height - 1.6) * 0.52;
+      const segs = 8;
+
+      // Center vertex
+      positions.push(0, centerY, 0);
+      normals.push(nx, 0.45, nz);
+      colors.push(0.86, 1.10, 0.82);
+
+      for (let i = 0; i < segs; i++) {
+        const theta = (i / segs) * Math.PI * 2;
+        const r = Math.cos(theta) * rx;
+        const y = centerY + Math.sin(theta) * ry;
+        const shade = 0.80 + (Math.sin(theta) * 0.5 + 0.5) * 0.32;
+        positions.push(cx * r, y, cz * r);
+        normals.push(nx, 0.35, nz);
+        colors.push(0.84 * shade, 1.08 * shade, 0.80 * shade);
+      }
+
+      for (let i = 0; i < segs; i++) {
+        const next = (i + 1) % segs;
+        indices.push(vOff, vOff + 1 + i, vOff + 1 + next);
+      }
+      vOff += 1 + segs;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
   return geo;
 }
 
@@ -262,7 +384,7 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     depthWrite: false,
     fog: false,
   });
-  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(230, 28, 18), skyMat);
+  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(210, 26, 16), skyMat);
   group.add(skyDome);
 
   // 2. Sculpted Lush Emerald Meadow Valley Terrain (210m × 185m) — vibrant greens, streamlined geometry
@@ -436,8 +558,21 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
   boulderInst.computeBoundingSphere();
   group.add(boulderInst);
 
-  // 6. Instanced 5-Tier Fresh Emerald Alpine Spruces on valley ridges (trimmed count & clear of camera orbit)
-  const pinePositions: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
+  // 6. Dynamic 3-Tier Instanced LOD System for Alpine Spruces & Broadleaf Meadow Trees
+  //    LOD 0 (< 54m): Full multi-tier merged spruce / multi-lobe broadleaf + shadow casting
+  //    LOD 1 (54-88m): Low-poly 2-tier spruce / 20-face broadleaf, zero shadow cost
+  //    LOD 2 (88-132m): 4-triangle crossed impostor billboard card
+  //    Culled (>= fogFar + 14): Zero GPU work beyond depth-fog wall!
+  interface TreeInstanceRecord {
+    x: number;
+    y: number;
+    z: number;
+    scale: number;
+    rot: number;
+    color: THREE.Color;
+  }
+
+  const pineRecords: TreeInstanceRecord[] = [];
   for (let i = 0; i < 56; i++) {
     const side = i % 2 === 0 ? -1 : 1;
     const px = side * (32 + ((i * 13.7) % 48));
@@ -446,78 +581,24 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     if (px > 20 && pz > 10 && pz < 46) continue;
     const py = gorgeHeightAt(px, pz);
     if (py < -1.0) continue;
-    pinePositions.push({
+    const shade = 0.80 + ((i * 0.13) % 0.30);
+    pineRecords.push({
       x: px,
       y: py,
       z: pz,
       scale: 0.78 + ((i * 0.27) % 0.78),
       rot: (i * 1.7) % (Math.PI * 2),
+      color: new THREE.Color('#24823c').multiplyScalar(shade),
     });
   }
 
-  if (pinePositions.length > 0) {
-    const trunkMat = new THREE.MeshStandardMaterial({ color: '#5d3e26', roughness: 0.92, metalness: 0.0 });
-    const foliageMat = new THREE.MeshStandardMaterial({ color: '#217838', roughness: 0.84, metalness: 0.0 });
-
-    const trunkGeo = new THREE.CylinderGeometry(0.12, 0.22, 1.9, 7);
-    trunkGeo.translate(0, 0.95, 0);
-
-    const tierConfigs = [
-      { r: 1.78, h: 2.35, y: 2.3 },
-      { r: 1.48, h: 2.25, y: 3.4 },
-      { r: 1.18, h: 2.15, y: 4.5 },
-      { r: 0.86, h: 1.95, y: 5.5 },
-      { r: 0.52, h: 1.65, y: 6.4 },
-    ];
-
-    const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, pinePositions.length);
-    trunkInst.castShadow = true;
-
-    const tierInsts = tierConfigs.map((cfg) => {
-      const geo = new THREE.ConeGeometry(cfg.r, cfg.h, 8);
-      geo.translate(0, cfg.y, 0);
-      const inst = new THREE.InstancedMesh(geo, foliageMat, pinePositions.length);
-      inst.castShadow = true;
-      inst.receiveShadow = true;
-      return inst;
-    });
-
-    const treeColor = new THREE.Color();
-    pinePositions.forEach((p, idx) => {
-      dummy.position.set(p.x, p.y - 0.35, p.z);
-      dummy.rotation.set(0, p.rot, 0);
-      dummy.scale.setScalar(p.scale);
-      dummy.updateMatrix();
-      trunkInst.setMatrixAt(idx, dummy.matrix);
-
-      const shade = 0.78 + ((idx * 0.13) % 0.34);
-      tierInsts.forEach((inst, tIdx) => {
-        const crownBoost = 0.80 + tIdx * 0.085;
-        treeColor.setRGB(
-          shade * 0.82 * crownBoost,
-          shade * 1.12 * crownBoost,
-          shade * 0.78 * crownBoost
-        );
-        dummy.rotation.set(0, p.rot + tIdx * 0.45, 0);
-        dummy.updateMatrix();
-        inst.setMatrixAt(idx, dummy.matrix);
-        inst.setColorAt(idx, treeColor);
-      });
-    });
-
-    trunkInst.instanceMatrix.needsUpdate = true;
-    trunkInst.computeBoundingSphere();
-    group.add(trunkInst);
-    tierInsts.forEach((inst) => {
-      inst.instanceMatrix.needsUpdate = true;
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      inst.computeBoundingSphere();
-      group.add(inst);
-    });
-  }
-
-  // 7. Cheerful Broadleaf Leafy Meadow Trees (optimized count, clear of low camera angles)
-  const leafyTrees: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
+  const broadleafRecords: TreeInstanceRecord[] = [];
+  const leafPalette = [
+    new THREE.Color('#278c31'),
+    new THREE.Color('#349e34'),
+    new THREE.Color('#1f7a30'),
+    new THREE.Color('#47b33a'),
+  ];
   for (let i = 0; i < 34; i++) {
     const r1 = seededRand(i * 11 + 3);
     const r2 = seededRand(i * 17 + 9);
@@ -529,76 +610,260 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     if (lx > 20 && lz > 8 && lz < 46) continue;
     const ly = gorgeHeightAt(lx, lz);
     if (ly < -1.2) continue;
-    leafyTrees.push({
+    broadleafRecords.push({
       x: lx,
       y: ly,
       z: lz,
       scale: 0.74 + r3 * 0.64,
       rot: r1 * Math.PI * 2,
+      color: leafPalette[i % leafPalette.length].clone(),
     });
   }
 
   const sharedShrubGeo = createLeafyShrubGeometry();
+  const envGeosToDispose: THREE.BufferGeometry[] = [
+    terrainGeo,
+    boulderGeo,
+    sharedShrubGeo,
+    skyDome.geometry,
+  ];
+  const envMatsToDispose: THREE.Material[] = [skyMat, terrainMat];
 
-  if (leafyTrees.length > 0) {
-    const bTrunkMat = new THREE.MeshStandardMaterial({ color: '#6b492d', roughness: 0.92, metalness: 0.0 });
-    const bLeafMat = new THREE.MeshStandardMaterial({
-      color: '#ffffff',
-      vertexColors: true,
-      roughness: 0.80,
-      metalness: 0.0,
-    });
-    const bTrunkGeo = new THREE.CylinderGeometry(0.14, 0.28, 2.5, 7);
-    bTrunkGeo.translate(0, 1.25, 0);
+  const trunkMat = new THREE.MeshStandardMaterial({ color: '#614228', roughness: 0.92, metalness: 0.0 });
+  const treeFoliageMat = new THREE.MeshStandardMaterial({
+    color: '#ffffff',
+    vertexColors: true,
+    roughness: 0.82,
+    metalness: 0.0,
+  });
+  const impostorFoliageMat = new THREE.MeshStandardMaterial({
+    color: '#ffffff',
+    vertexColors: true,
+    roughness: 0.88,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  envMatsToDispose.push(trunkMat, treeFoliageMat, impostorFoliageMat);
 
-    const bTrunkInst = new THREE.InstancedMesh(bTrunkGeo, bTrunkMat, leafyTrees.length);
-    const bCrownInst = new THREE.InstancedMesh(sharedShrubGeo, bLeafMat, leafyTrees.length * 2);
-    bTrunkInst.castShadow = true;
-    bCrownInst.castShadow = true;
-    bCrownInst.receiveShadow = true;
+  // Pine LOD Geometries (LOD 0: 5-tier merged, LOD 1: 2-tier 5-seg merged, LOD 2: 4-tri cross-card)
+  const pineTrunkGeo0 = new THREE.CylinderGeometry(0.12, 0.22, 1.9, 7);
+  pineTrunkGeo0.translate(0, 0.95, 0);
+  const pineTrunkGeo1 = new THREE.CylinderGeometry(0.12, 0.22, 1.9, 5);
+  pineTrunkGeo1.translate(0, 0.95, 0);
+  const pineCrownGeo0 = createMergedPineCrownGeometry(
+    [
+      { r: 1.78, h: 2.35, y: 2.3, shade: 0.84 },
+      { r: 1.48, h: 2.25, y: 3.4, shade: 0.92 },
+      { r: 1.18, h: 2.15, y: 4.5, shade: 1.00 },
+      { r: 0.86, h: 1.95, y: 5.5, shade: 1.08 },
+      { r: 0.52, h: 1.65, y: 6.4, shade: 1.16 },
+    ],
+    7
+  );
+  const pineCrownGeo1 = createMergedPineCrownGeometry(
+    [
+      { r: 1.76, h: 3.4, y: 2.9, shade: 0.92 },
+      { r: 1.12, h: 3.2, y: 5.2, shade: 1.10 },
+    ],
+    5
+  );
+  const pineImpostorGeo2 = createTreeImpostorCardGeometry(3.3, 7.1, true);
+  envGeosToDispose.push(pineTrunkGeo0, pineTrunkGeo1, pineCrownGeo0, pineCrownGeo1, pineImpostorGeo2);
 
-    const leafPalette = [
-      new THREE.Color('#278c31'),
-      new THREE.Color('#349e34'),
-      new THREE.Color('#1f7a30'),
-      new THREE.Color('#47b33a'),
-    ];
-    const tmpLeafCol = new THREE.Color();
+  const pineMax = Math.max(1, pineRecords.length);
+  const pineTrunk0 = new THREE.InstancedMesh(pineTrunkGeo0, trunkMat, pineMax);
+  const pineCrown0 = new THREE.InstancedMesh(pineCrownGeo0, treeFoliageMat, pineMax);
+  pineTrunk0.castShadow = true;
+  pineCrown0.castShadow = true;
+  pineCrown0.receiveShadow = true;
+  pineTrunk0.frustumCulled = false;
+  pineCrown0.frustumCulled = false;
 
-    leafyTrees.forEach((t, idx) => {
-      dummy.position.set(t.x, t.y - 0.35, t.z);
-      dummy.rotation.set(0, t.rot, 0);
-      dummy.scale.setScalar(t.scale);
-      dummy.updateMatrix();
-      bTrunkInst.setMatrixAt(idx, dummy.matrix);
+  const pineTrunk1 = new THREE.InstancedMesh(pineTrunkGeo1, trunkMat, pineMax);
+  const pineCrown1 = new THREE.InstancedMesh(pineCrownGeo1, treeFoliageMat, pineMax);
+  pineCrown1.receiveShadow = true;
+  pineTrunk1.frustumCulled = false;
+  pineCrown1.frustumCulled = false;
 
-      const baseCol = leafPalette[idx % leafPalette.length];
+  const pineCard2 = new THREE.InstancedMesh(pineImpostorGeo2, impostorFoliageMat, pineMax);
+  pineCard2.frustumCulled = false;
 
-      // Lower wide leafy canopy + upper sunlit ruffled crown
-      dummy.position.set(t.x, t.y + 1.85 * t.scale, t.z);
-      dummy.rotation.set(0, t.rot, 0);
-      dummy.scale.set(t.scale * 2.45, t.scale * 2.25, t.scale * 2.35);
-      dummy.updateMatrix();
-      bCrownInst.setMatrixAt(idx * 2, dummy.matrix);
-      tmpLeafCol.copy(baseCol).multiplyScalar(0.92);
-      bCrownInst.setColorAt(idx * 2, tmpLeafCol);
-
-      dummy.position.set(t.x + Math.cos(t.rot) * 0.28 * t.scale, t.y + 2.85 * t.scale, t.z + Math.sin(t.rot) * 0.28 * t.scale);
-      dummy.rotation.set(0.08, t.rot + 1.9, -0.06);
-      dummy.scale.set(t.scale * 1.92, t.scale * 1.95, t.scale * 1.88);
-      dummy.updateMatrix();
-      bCrownInst.setMatrixAt(idx * 2 + 1, dummy.matrix);
-      tmpLeafCol.copy(baseCol).multiplyScalar(1.08);
-      bCrownInst.setColorAt(idx * 2 + 1, tmpLeafCol);
-    });
-
-    bTrunkInst.instanceMatrix.needsUpdate = true;
-    bCrownInst.instanceMatrix.needsUpdate = true;
-    if (bCrownInst.instanceColor) bCrownInst.instanceColor.needsUpdate = true;
-    bTrunkInst.computeBoundingSphere();
-    bCrownInst.computeBoundingSphere();
-    group.add(bTrunkInst, bCrownInst);
+  if (pineRecords.length > 0) {
+    group.add(pineTrunk0, pineCrown0, pineTrunk1, pineCrown1, pineCard2);
   }
+
+  // Broadleaf LOD Geometries (LOD 0: 2-lobe organic shrub crown, LOD 1: 20-face low-poly icosahedron, LOD 2: 4-tri card)
+  const leafTrunkGeo0 = new THREE.CylinderGeometry(0.14, 0.28, 2.5, 7);
+  leafTrunkGeo0.translate(0, 1.25, 0);
+  const leafTrunkGeo1 = new THREE.CylinderGeometry(0.14, 0.26, 2.4, 5);
+  leafTrunkGeo1.translate(0, 1.2, 0);
+  const leafCrownGeo1 = new THREE.IcosahedronGeometry(1.55, 0);
+  leafCrownGeo1.translate(0, 3.05, 0);
+  const leafCols1 = new Float32Array(leafCrownGeo1.attributes.position.count * 3);
+  for (let i = 0; i < leafCrownGeo1.attributes.position.count; i++) {
+    const py = leafCrownGeo1.attributes.position.getY(i);
+    const ao = 0.72 + Math.min(1, Math.max(0, (py - 1.6) / 2.8)) * 0.36;
+    leafCols1[i * 3] = ao * 0.96;
+    leafCols1[i * 3 + 1] = ao * 1.04;
+    leafCols1[i * 3 + 2] = ao * 0.92;
+  }
+  leafCrownGeo1.setAttribute('color', new THREE.BufferAttribute(leafCols1, 3));
+  const leafImpostorGeo2 = createTreeImpostorCardGeometry(3.4, 4.9, false);
+  envGeosToDispose.push(leafTrunkGeo0, leafTrunkGeo1, leafCrownGeo1, leafImpostorGeo2);
+
+  const leafMax = Math.max(1, broadleafRecords.length);
+  const leafTrunk0 = new THREE.InstancedMesh(leafTrunkGeo0, trunkMat, leafMax);
+  const leafCrown0 = new THREE.InstancedMesh(sharedShrubGeo, treeFoliageMat, leafMax * 2);
+  leafTrunk0.castShadow = true;
+  leafCrown0.castShadow = true;
+  leafCrown0.receiveShadow = true;
+  leafTrunk0.frustumCulled = false;
+  leafCrown0.frustumCulled = false;
+
+  const leafTrunk1 = new THREE.InstancedMesh(leafTrunkGeo1, trunkMat, leafMax);
+  const leafCrown1 = new THREE.InstancedMesh(leafCrownGeo1, treeFoliageMat, leafMax);
+  leafCrown1.receiveShadow = true;
+  leafTrunk1.frustumCulled = false;
+  leafCrown1.frustumCulled = false;
+
+  const leafCard2 = new THREE.InstancedMesh(leafImpostorGeo2, impostorFoliageMat, leafMax);
+  leafCard2.frustumCulled = false;
+
+  if (broadleafRecords.length > 0) {
+    group.add(leafTrunk0, leafCrown0, leafTrunk1, leafCrown1, leafCard2);
+  }
+
+  const tmpLeafCol = new THREE.Color();
+  const lastLodCamPos = new THREE.Vector3(1e6, 1e6, 1e6);
+  let lastLodFogFar = -1;
+
+  const updateTreeLODs = (cameraPos: THREE.Vector3, fogFar: number) => {
+    const camMovedSq = cameraPos.distanceToSquared(lastLodCamPos);
+    if (camMovedSq < 6.25 && Math.abs(fogFar - lastLodFogFar) < 4.0) {
+      return;
+    }
+    lastLodCamPos.copy(cameraPos);
+    lastLodFogFar = fogFar;
+
+    // 1. Re-bucket Alpine Spruces across LOD 0 / LOD 1 / LOD 2 / Culled
+    let p0 = 0;
+    let p1 = 0;
+    let p2 = 0;
+    for (let i = 0; i < pineRecords.length; i++) {
+      const p = pineRecords[i];
+      const dx = p.x - cameraPos.x;
+      const dy = p.y - cameraPos.y;
+      const dz = p.z - cameraPos.z;
+      const bucket = classifyTreeLod(Math.hypot(dx, dy, dz), fogFar);
+      if (bucket === -1) continue;
+
+      dummy.position.set(p.x, p.y - 0.35, p.z);
+      dummy.rotation.set(0, p.rot, 0);
+      dummy.scale.setScalar(p.scale);
+      dummy.updateMatrix();
+
+      if (bucket === 0) {
+        pineTrunk0.setMatrixAt(p0, dummy.matrix);
+        pineCrown0.setMatrixAt(p0, dummy.matrix);
+        pineCrown0.setColorAt(p0, p.color);
+        p0++;
+      } else if (bucket === 1) {
+        pineTrunk1.setMatrixAt(p1, dummy.matrix);
+        pineCrown1.setMatrixAt(p1, dummy.matrix);
+        pineCrown1.setColorAt(p1, p.color);
+        p1++;
+      } else {
+        pineCard2.setMatrixAt(p2, dummy.matrix);
+        pineCard2.setColorAt(p2, p.color);
+        p2++;
+      }
+    }
+    pineTrunk0.count = p0;
+    pineCrown0.count = p0;
+    pineTrunk1.count = p1;
+    pineCrown1.count = p1;
+    pineCard2.count = p2;
+    pineTrunk0.instanceMatrix.needsUpdate = true;
+    pineCrown0.instanceMatrix.needsUpdate = true;
+    if (pineCrown0.instanceColor) pineCrown0.instanceColor.needsUpdate = true;
+    pineTrunk1.instanceMatrix.needsUpdate = true;
+    pineCrown1.instanceMatrix.needsUpdate = true;
+    if (pineCrown1.instanceColor) pineCrown1.instanceColor.needsUpdate = true;
+    pineCard2.instanceMatrix.needsUpdate = true;
+    if (pineCard2.instanceColor) pineCard2.instanceColor.needsUpdate = true;
+
+    // 2. Re-bucket Broadleaf Meadow Trees across LOD 0 / LOD 1 / LOD 2 / Culled
+    let b0 = 0;
+    let b1 = 0;
+    let b2 = 0;
+    for (let i = 0; i < broadleafRecords.length; i++) {
+      const t = broadleafRecords[i];
+      const dx = t.x - cameraPos.x;
+      const dy = t.y - cameraPos.y;
+      const dz = t.z - cameraPos.z;
+      const bucket = classifyTreeLod(Math.hypot(dx, dy, dz), fogFar);
+      if (bucket === -1) continue;
+
+      if (bucket === 0) {
+        dummy.position.set(t.x, t.y - 0.35, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.setScalar(t.scale);
+        dummy.updateMatrix();
+        leafTrunk0.setMatrixAt(b0, dummy.matrix);
+
+        dummy.position.set(t.x, t.y + 1.85 * t.scale, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.set(t.scale * 2.45, t.scale * 2.25, t.scale * 2.35);
+        dummy.updateMatrix();
+        leafCrown0.setMatrixAt(b0 * 2, dummy.matrix);
+        tmpLeafCol.copy(t.color).multiplyScalar(0.92);
+        leafCrown0.setColorAt(b0 * 2, tmpLeafCol);
+
+        dummy.position.set(
+          t.x + Math.cos(t.rot) * 0.28 * t.scale,
+          t.y + 2.85 * t.scale,
+          t.z + Math.sin(t.rot) * 0.28 * t.scale
+        );
+        dummy.rotation.set(0.08, t.rot + 1.9, -0.06);
+        dummy.scale.set(t.scale * 1.92, t.scale * 1.95, t.scale * 1.88);
+        dummy.updateMatrix();
+        leafCrown0.setMatrixAt(b0 * 2 + 1, dummy.matrix);
+        tmpLeafCol.copy(t.color).multiplyScalar(1.08);
+        leafCrown0.setColorAt(b0 * 2 + 1, tmpLeafCol);
+        b0++;
+      } else if (bucket === 1) {
+        dummy.position.set(t.x, t.y - 0.35, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.setScalar(t.scale);
+        dummy.updateMatrix();
+        leafTrunk1.setMatrixAt(b1, dummy.matrix);
+        leafCrown1.setMatrixAt(b1, dummy.matrix);
+        leafCrown1.setColorAt(b1, t.color);
+        b1++;
+      } else {
+        dummy.position.set(t.x, t.y - 0.35, t.z);
+        dummy.rotation.set(0, t.rot, 0);
+        dummy.scale.setScalar(t.scale);
+        dummy.updateMatrix();
+        leafCard2.setMatrixAt(b2, dummy.matrix);
+        leafCard2.setColorAt(b2, t.color);
+        b2++;
+      }
+    }
+    leafTrunk0.count = b0;
+    leafCrown0.count = b0 * 2;
+    leafTrunk1.count = b1;
+    leafCrown1.count = b1;
+    leafCard2.count = b2;
+    leafTrunk0.instanceMatrix.needsUpdate = true;
+    leafCrown0.instanceMatrix.needsUpdate = true;
+    if (leafCrown0.instanceColor) leafCrown0.instanceColor.needsUpdate = true;
+    leafTrunk1.instanceMatrix.needsUpdate = true;
+    leafCrown1.instanceMatrix.needsUpdate = true;
+    if (leafCrown1.instanceColor) leafCrown1.instanceColor.needsUpdate = true;
+    leafCard2.instanceMatrix.needsUpdate = true;
+    if (leafCard2.instanceColor) leafCard2.instanceColor.needsUpdate = true;
+  };
 
   // 8. Lush 3D Wind-Swaying Meadow Grass Tufts (~2,150 InstancedMesh 7-blade clumps for smooth FPS)
   const grassWindUniforms = {
@@ -781,12 +1046,21 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     group.add(flowerInst);
   }
 
-  const update = (elapsed: number, windKmh: number, dayNight: DayNightLightingState) => {
+  const update = (
+    elapsed: number,
+    windKmh: number,
+    dayNight: DayNightLightingState,
+    depthFog: DepthFogParams,
+    cameraPosition: THREE.Vector3
+  ) => {
     grassWindUniforms.uGrassTime.value = elapsed;
     grassWindUniforms.uGrassWind.value = Math.min(1, windKmh / 120);
 
-    // Update 3D Gerstner river swells, Fresnel sky reflections & physical impact ripples
-    riverWater.update(elapsed, windKmh, dayNight);
+    // Update dynamic 3-tier tree LODs (spruces & broadleaf) based on live camera distance & fog cull wall
+    updateTreeLODs(cameraPosition, depthFog.far);
+
+    // Update 3D Gerstner river swells, Fresnel sky reflections & depth-based horizon fog
+    riverWater.update(elapsed, windKmh, dayNight, depthFog);
 
     // Drive real-time GLSL atmospheric sky shader from solar arc & day-night color temperature
     skyUniforms.uSunDir.value.set(
@@ -818,5 +1092,11 @@ export function createGorgeEnvironment(mats: EnvironmentMaterials): GorgeEnviron
     skyUniforms.uCloudOffset.value = elapsed * (0.015 + (windKmh / 140) * 0.045);
   };
 
-  return { group, riverWater, update };
+  const dispose = () => {
+    riverWater.dispose();
+    envGeosToDispose.forEach((g) => g.dispose());
+    envMatsToDispose.forEach((m) => m.dispose());
+  };
+
+  return { group, riverWater, update, dispose };
 }

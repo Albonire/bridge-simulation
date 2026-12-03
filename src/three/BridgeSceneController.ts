@@ -65,6 +65,7 @@ import {
   selectDominantMemberForNode,
 } from '../simulation/inspection';
 import { enforceCameraBounds } from '../simulation/terrain';
+import { computeAdaptiveDepthFogRange, DepthFogParams } from '../simulation/depthFogAndLod';
 
 export interface SceneControlState extends SimulationParams {
   isPlaying: boolean;
@@ -274,7 +275,8 @@ export class BridgeSceneController {
   private headlightMat!: THREE.MeshStandardMaterial;
   private taillightMat!: THREE.MeshStandardMaterial;
   private currentDayNight!: DayNightLightingState;
-  private sceneFog!: THREE.FogExp2;
+  private currentDepthFog: DepthFogParams = computeAdaptiveDepthFogRange(54.5, 0);
+  private sceneFog!: THREE.Fog;
 
   private memberVisuals: MemberVisual[] = [];
   private gussetVisuals: GussetVisual[] = [];
@@ -396,10 +398,10 @@ export class BridgeSceneController {
     this.renderer.domElement.style.height = '100%';
     container.appendChild(this.renderer.domElement);
 
-    // 2. Scene, dynamic atmospheric horizon fog & procedural outdoor sky PMREM reflections
+    // 2. Scene, linear depth-matched atmospheric fog & procedural outdoor sky PMREM reflections
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#9cd3f7');
-    this.sceneFog = new THREE.FogExp2('#c2e2f7', 0.0028);
+    this.sceneFog = new THREE.Fog('#c2e2f7', this.currentDepthFog.near, this.currentDepthFog.far);
     this.scene.fog = this.sceneFog;
 
     try {
@@ -451,7 +453,7 @@ export class BridgeSceneController {
     }
 
     // 3. Camera & Touch-Friendly OrbitControls with strict terrain-clearance guard
-    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 340);
+    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.25, 260);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.065;
@@ -615,8 +617,13 @@ export class BridgeSceneController {
 
     this.scene.environmentIntensity = dn.envIntensity;
 
+    this.currentDepthFog = computeAdaptiveDepthFogRange(
+      this.camera.position.length(),
+      dn.nightLampFactor
+    );
     this.sceneFog.color.setRGB(dn.fogColor.r, dn.fogColor.g, dn.fogColor.b);
-    this.sceneFog.density = dn.fogDensity;
+    this.sceneFog.near = this.currentDepthFog.near;
+    this.sceneFog.far = this.currentDepthFog.far;
     if (this.scene.background instanceof THREE.Color) {
       this.scene.background.setRGB(dn.fogColor.r, dn.fogColor.g, dn.fogColor.b);
     }
@@ -637,7 +644,7 @@ export class BridgeSceneController {
       this.taillightMat.emissiveIntensity = 0.5 + dn.nightLampFactor * 1.9;
     }
     if (this.postProcessing) {
-      this.postProcessing.updateForLighting(dn, this.cameraShakeAmp * 0.55);
+      this.postProcessing.updateForLighting(dn, this.currentDepthFog, this.cameraShakeAmp * 0.55);
     }
   }
 
@@ -2119,8 +2126,15 @@ export class BridgeSceneController {
     const engineVib = this.engine.collapsed ? 0 : 0.4 + Math.min(1, this.smoothedTruckSpeedMs / 4.5) * 0.8;
     this.truck.updateDynamics(dt, this.engine.elapsed, activeWarning, engineVib);
 
-    // 7. Animate river reflections, day-night sky shader, atmospheric/debris FX & 3D spatial audio
-    this.gorgeEnv.update(this.engine.elapsed, this.state.windKmh, this.currentDayNight);
+    // 7. Animate river reflections, day-night sky shader, instanced tree & vehicle LODs, atmospheric/debris FX & 3D spatial audio
+    this.truck.updateLOD(this.camera.position);
+    this.gorgeEnv.update(
+      this.engine.elapsed,
+      this.state.windKmh,
+      this.currentDayNight,
+      this.currentDepthFog,
+      this.camera.position
+    );
     this.updateAtmosphericAndFailureFX(dt);
     this.audioEngine.update(
       dt,
@@ -2340,8 +2354,20 @@ export class BridgeSceneController {
     if (enforceCameraBounds(this.camera.position, this.controls.target, 3.5)) {
       this.camera.lookAt(this.controls.target);
     }
+    this.currentDepthFog = computeAdaptiveDepthFogRange(
+      this.camera.position.length(),
+      this.currentDayNight.nightLampFactor
+    );
+    this.sceneFog.near = this.currentDepthFog.near;
+    this.sceneFog.far = this.currentDepthFog.far;
+    this.truck.updateLOD(this.camera.position);
+
     if (this.postProcessing) {
-      this.postProcessing.updateForLighting(this.currentDayNight, this.cameraShakeAmp * 0.55);
+      this.postProcessing.updateForLighting(
+        this.currentDayNight,
+        this.currentDepthFog,
+        this.cameraShakeAmp * 0.55
+      );
       this.postProcessing.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -2388,6 +2414,13 @@ export class BridgeSceneController {
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(pr);
     this.postProcessing?.setSize(width, height, pr);
+    if (!this.contextLost) {
+      if (this.postProcessing) {
+        this.postProcessing.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
     if (this.inspectedMemberId !== null) {
       this.updateInspectionProjection();
     }
@@ -2525,7 +2558,8 @@ export class BridgeSceneController {
     this.controls.removeEventListener('start', this.handleControlsStart);
     this.audioEngine.dispose();
     this.debrisSystem.dispose();
-    this.gorgeEnv.riverWater.dispose();
+    this.truck.dispose();
+    this.gorgeEnv.dispose();
     this.postProcessing?.dispose();
     this.controls.dispose();
 

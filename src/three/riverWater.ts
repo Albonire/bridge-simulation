@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WATER_LEVEL_Y } from '../simulation/trussEngine';
 import { DayNightLightingState } from '../simulation/dayNightCycle';
+import { DepthFogParams } from '../simulation/depthFogAndLod';
 import {
   MAX_WATER_RIPPLES,
   WaterRipplePool,
@@ -127,7 +128,8 @@ const RIVER_FRAG_SHADER = /* glsl */ `
   uniform vec3 uSkyHorizon;
   uniform vec3 uWaterTint;
   uniform vec3 uFogColor;
-  uniform float uFogDensity;
+  uniform float uFogNear;
+  uniform float uFogFar;
   uniform float uNightLampFactor;
 
   varying vec3 vWorldPos;
@@ -276,9 +278,11 @@ const RIVER_FRAG_SHADER = /* glsl */ `
     vec3 foamCol = mix(uSkyHorizon * 0.92, vec3(0.96, 0.99, 1.0), 0.58) * mix(0.55, 1.0, sunAbove);
     color = mix(color, foamCol, totalFoam);
 
-    // 6. Seamless exponential atmospheric horizon fog matching scene.fog
-    float fogFactor = 1.0 - exp(-pow(viewDist * uFogDensity, 2.0));
-    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+    // 6. Seamless depth-based atmospheric horizon fog matching post-processing DepthFogPass
+    float fogT = smoothstep(uFogNear, uFogFar, viewDist);
+    float fogFactor = mix(fogT, fogT * fogT, 0.28);
+    vec3 horizonFog = mix(uFogColor, uSkyHorizon, fogT * 0.72);
+    color = mix(color, horizonFog, clamp(fogFactor * 0.62, 0.0, 0.85));
 
     // Output true linear HDR so EffectComposer + OutputPass (ACESFilmic + sRGB) renders rich crystalline depth + specular bloom
     vec3 linBase = pow(clamp(color, 0.0, 1.0), vec3(2.2));
@@ -293,7 +297,12 @@ export interface RiverWaterSystem {
   ripplePool: WaterRipplePool;
   spawnSplash: (x: number, z: number, energy?: number) => void;
   clearRipples: () => void;
-  update: (elapsed: number, windKmh: number, dayNight: DayNightLightingState) => void;
+  update: (
+    elapsed: number,
+    windKmh: number,
+    dayNight: DayNightLightingState,
+    depthFog: DepthFogParams
+  ) => void;
   dispose: () => void;
 }
 
@@ -329,7 +338,8 @@ export function createRiverWaterSystem(): RiverWaterSystem {
     uSkyHorizon: { value: new THREE.Color('#d2eeff') },
     uWaterTint: { value: new THREE.Color('#f4fbff') },
     uFogColor: { value: new THREE.Color('#bfe0f6') },
-    uFogDensity: { value: 0.0026 },
+    uFogNear: { value: 70.0 },
+    uFogFar: { value: 124.0 },
     uNightLampFactor: { value: 0.0 },
   };
 
@@ -358,7 +368,12 @@ export function createRiverWaterSystem(): RiverWaterSystem {
     }
   };
 
-  const update = (elapsed: number, windKmh: number, dayNight: DayNightLightingState) => {
+  const update = (
+    elapsed: number,
+    windKmh: number,
+    dayNight: DayNightLightingState,
+    depthFog: DepthFogParams
+  ) => {
     lastElapsed = elapsed;
     ripplePool.pruneExpired(elapsed);
 
@@ -396,7 +411,8 @@ export function createRiverWaterSystem(): RiverWaterSystem {
       dayNight.fogColor.g,
       dayNight.fogColor.b
     );
-    uniforms.uFogDensity.value = dayNight.fogDensity;
+    uniforms.uFogNear.value = depthFog.near;
+    uniforms.uFogFar.value = depthFog.far;
     uniforms.uNightLampFactor.value = dayNight.nightLampFactor;
 
     const active = ripplePool.ripples;
