@@ -209,7 +209,8 @@ export function createCinematicPostProcessing(
   width: number,
   height: number,
   pixelRatio: number,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  enablePostProcessing = true
 ): CinematicPostProcessing {
   let composer: EffectComposer | null = null;
   let renderTarget: THREE.WebGLRenderTarget | null = null;
@@ -219,81 +220,86 @@ export function createCinematicPostProcessing(
   let bloomPass: UnrealBloomPass | null = null;
   let finishPass: ShaderPass | null = null;
 
-  try {
-    const isWebGL2 = renderer.capabilities.isWebGL2;
-    const rtWidth = Math.max(1, Math.floor(width * pixelRatio));
-    const rtHeight = Math.max(1, Math.floor(height * pixelRatio));
+  if (enablePostProcessing) {
+    try {
+      const isWebGL2 = renderer.capabilities.isWebGL2;
+      const rtWidth = Math.max(1, Math.floor(width * pixelRatio));
+      const rtHeight = Math.max(1, Math.floor(height * pixelRatio));
 
-    const makeDepthTex = () => {
-      const dt = new THREE.DepthTexture(rtWidth, rtHeight);
-      dt.format = THREE.DepthFormat;
-      dt.type = isWebGL2 ? THREE.UnsignedIntType : THREE.UnsignedShortType;
-      dt.minFilter = THREE.NearestFilter;
-      dt.magFilter = THREE.NearestFilter;
-      return dt;
-    };
+      const makeDepthTex = () => {
+        const dt = new THREE.DepthTexture(rtWidth, rtHeight);
+        dt.format = THREE.DepthFormat;
+        dt.type = isWebGL2 ? THREE.UnsignedIntType : THREE.UnsignedShortType;
+        dt.minFilter = THREE.NearestFilter;
+        dt.magFilter = THREE.NearestFilter;
+        return dt;
+      };
 
-    depthTexture = makeDepthTex();
+      depthTexture = makeDepthTex();
 
-    renderTarget = new THREE.WebGLRenderTarget(rtWidth, rtHeight, {
-      type: THREE.HalfFloatType,
-      samples: 0, // Required so depthTexture populates reliably across all WebGL2 drivers
-      depthBuffer: true,
-      depthTexture,
-    });
+      renderTarget = new THREE.WebGLRenderTarget(rtWidth, rtHeight, {
+        type: THREE.HalfFloatType,
+        samples: 0, // Required so depthTexture populates reliably across all WebGL2 drivers
+        depthBuffer: true,
+        depthTexture,
+      });
 
-    composer = new EffectComposer(renderer, renderTarget);
-    // Ensure renderTarget2 has its own dedicated DepthTexture (independent of renderTarget1)
-    // so ping-pong swapping never causes stale depth reads or WebGL feedback loops
-    if (!composer.renderTarget2.depthTexture || composer.renderTarget2.depthTexture === depthTexture) {
-      depthTexture2 = makeDepthTex();
-      composer.renderTarget2.depthTexture = depthTexture2;
-    } else {
-      depthTexture2 = composer.renderTarget2.depthTexture;
+      // Ensure renderer already carries exact pixelRatio before constructing EffectComposer
+      renderer.setPixelRatio(pixelRatio);
+      composer = new EffectComposer(renderer, renderTarget);
+      // Ensure renderTarget2 has its own dedicated DepthTexture (independent of renderTarget1)
+      // so ping-pong swapping never causes stale depth reads or WebGL feedback loops
+      if (!composer.renderTarget2.depthTexture || composer.renderTarget2.depthTexture === depthTexture) {
+        depthTexture2 = makeDepthTex();
+        composer.renderTarget2.depthTexture = depthTexture2;
+      } else {
+        depthTexture2 = composer.renderTarget2.depthTexture;
+      }
+      // Call setSize(logicalWidth, logicalHeight) ONCE (never setPixelRatio before setSize!)
+      // because EffectComposer initializes _width/_height from renderTarget's physical pixels.
+      composer.setSize(width, height);
+
+      const renderPass = new RenderPass(scene, camera);
+      composer.addPass(renderPass);
+
+      // 1. True Depth-Based Atmospheric Fog Pass (linear HDR, sky-preserving)
+      depthFogPass = new ShaderPass(DEPTH_FOG_SHADER);
+      depthFogPass.uniforms.tDepth.value = composer.readBuffer.depthTexture;
+      depthFogPass.uniforms.uCameraNear.value = camera.near;
+      depthFogPass.uniforms.uCameraFar.value = camera.far;
+      composer.addPass(depthFogPass);
+
+      // 2. Light, refined HDR bloom
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
+        0.14,
+        0.28,
+        1.22
+      );
+      composer.addPass(bloomPass);
+
+      // 3. Exact ACESFilmicToneMapping + sRGB conversion
+      const outputPass = new OutputPass();
+      composer.addPass(outputPass);
+
+      // 4. Lightweight FXAA + subtle cinematic vignette & tonal polish
+      finishPass = new ShaderPass(CINEMATIC_FINISH_SHADER);
+      finishPass.uniforms.uTexelSize.value.set(1 / rtWidth, 1 / rtHeight);
+      finishPass.uniforms.uEnableAA.value = isSoftwareGl ? 0.0 : 1.0;
+      composer.addPass(finishPass);
+    } catch {
+      depthTexture?.dispose();
+      depthTexture2?.dispose();
+      renderTarget?.dispose();
+      composer?.dispose();
+      depthTexture = null;
+      depthTexture2 = null;
+      renderTarget = null;
+      composer = null;
+      depthFogPass = null;
+      bloomPass = null;
+      finishPass = null;
     }
-    composer.setPixelRatio(pixelRatio);
-    composer.setSize(width, height);
-
-    const renderPass = new RenderPass(scene, camera);
-    composer.addPass(renderPass);
-
-    // 1. True Depth-Based Atmospheric Fog Pass (linear HDR, sky-preserving)
-    depthFogPass = new ShaderPass(DEPTH_FOG_SHADER);
-    depthFogPass.uniforms.tDepth.value = composer.readBuffer.depthTexture;
-    depthFogPass.uniforms.uCameraNear.value = camera.near;
-    depthFogPass.uniforms.uCameraFar.value = camera.far;
-    composer.addPass(depthFogPass);
-
-    // 2. Light, refined HDR bloom
-    bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
-      0.14,
-      0.28,
-      1.22
-    );
-    composer.addPass(bloomPass);
-
-    // 3. Exact ACESFilmicToneMapping + sRGB conversion
-    const outputPass = new OutputPass();
-    composer.addPass(outputPass);
-
-    // 4. Lightweight FXAA + subtle cinematic vignette & tonal polish
-    finishPass = new ShaderPass(CINEMATIC_FINISH_SHADER);
-    finishPass.uniforms.uTexelSize.value.set(1 / rtWidth, 1 / rtHeight);
-    finishPass.uniforms.uEnableAA.value = isSoftwareGl ? 0.0 : 1.0;
-    composer.addPass(finishPass);
-  } catch {
-    depthTexture?.dispose();
-    depthTexture2?.dispose();
-    renderTarget?.dispose();
-    composer?.dispose();
-    depthTexture = null;
-    depthTexture2 = null;
-    renderTarget = null;
-    composer = null;
-    depthFogPass = null;
-    bloomPass = null;
-    finishPass = null;
   }
 
   const render = () => {
@@ -312,7 +318,12 @@ export function createCinematicPostProcessing(
 
   const setSize = (w: number, h: number, pr: number) => {
     if (!composer) return;
-    composer.setPixelRatio(pr);
+    // Update logical size first and then pixelRatio only if it actually changed to prevent double-resizing FBOs
+    const currentPr = renderer.getPixelRatio();
+    if (Math.abs(currentPr - pr) > 0.001) {
+      renderer.setPixelRatio(pr);
+      composer.setPixelRatio(pr);
+    }
     composer.setSize(w, h);
     const rtW = Math.max(1, Math.floor(w * pr));
     const rtH = Math.max(1, Math.floor(h * pr));

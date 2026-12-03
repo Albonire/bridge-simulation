@@ -39,7 +39,6 @@ export default function App() {
   const [material, setMaterial] = useState<MaterialId>('a36');
   const [stressMap, setStressMap] = useState<boolean>(false);
   const [followTruck, setFollowTruck] = useState<boolean>(false);
-  const [slowMoOnFailure, setSlowMoOnFailure] = useState<boolean>(false);
   const [inspectMode, setInspectMode] = useState<boolean>(false);
   const [inspectedElement, setInspectedElement] = useState<InspectedElementSnapshot | null>(null);
   const [audioMuted, setAudioMuted] = useState<boolean>(false);
@@ -125,7 +124,7 @@ export default function App() {
           material: 'a36',
           stressMap: false,
           followTruck: false,
-          slowMoOnFailure: false,
+          slowMoOnFailure: true,
           inspectMode: false,
         },
         (nextTelemetry) => setTelemetry(nextTelemetry),
@@ -218,15 +217,6 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleSlowMoOnFailure = useCallback(() => {
-    controllerRef.current?.unlockAudio();
-    setSlowMoOnFailure((prev) => {
-      const next = !prev;
-      controllerRef.current?.updateState({ slowMoOnFailure: next });
-      return next;
-    });
-  }, []);
-
   const handleToggleInspectMode = useCallback(() => {
     controllerRef.current?.unlockAudio();
     setInspectMode((prev) => {
@@ -308,7 +298,6 @@ export default function App() {
         material={material}
         stressMap={stressMap}
         followTruck={followTruck}
-        slowMoOnFailure={slowMoOnFailure}
         inspectMode={inspectMode}
         audioMuted={audioMuted}
         status={telemetry.status}
@@ -321,7 +310,6 @@ export default function App() {
         onChangeMaterial={handleMaterial}
         onToggleStressMap={handleToggleStressMap}
         onToggleFollowTruck={handleToggleFollowTruck}
-        onToggleSlowMoOnFailure={handleToggleSlowMoOnFailure}
         onToggleInspectMode={handleToggleInspectMode}
         onToggleAudio={handleToggleAudio}
         onResetBridge={handleResetBridge}

@@ -6,7 +6,6 @@ import {
   CloudSun,
   Crosshair,
   Eye,
-  Gauge,
   Pause,
   Play,
   RotateCcw,
@@ -28,7 +27,6 @@ interface ControlPanelProps {
   material: MaterialId;
   stressMap: boolean;
   followTruck: boolean;
-  slowMoOnFailure: boolean;
   inspectMode: boolean;
   audioMuted: boolean;
   status: StructuralStatus;
@@ -41,7 +39,6 @@ interface ControlPanelProps {
   onChangeMaterial: (material: MaterialId) => void;
   onToggleStressMap: () => void;
   onToggleFollowTruck: () => void;
-  onToggleSlowMoOnFailure: () => void;
   onToggleInspectMode: () => void;
   onToggleAudio: () => void;
   onResetBridge: () => void;
@@ -72,7 +69,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   material,
   stressMap,
   followTruck,
-  slowMoOnFailure,
   inspectMode,
   audioMuted,
   status,
@@ -85,7 +81,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onChangeMaterial,
   onToggleStressMap,
   onToggleFollowTruck,
-  onToggleSlowMoOnFailure,
   onToggleInspectMode,
   onToggleAudio,
   onResetBridge,
@@ -395,7 +390,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               aria-labelledby="tab-vista"
               className="flex flex-col gap-2"
             >
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   id="toggle-mapa-esfuerzos"
                   type="button"
@@ -426,22 +421,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                 >
                   <Video className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>Seguir carga</span>
-                </button>
-
-                <button
-                  id="toggle-camara-lenta"
-                  type="button"
-                  role="switch"
-                  aria-checked={slowMoOnFailure}
-                  onClick={onToggleSlowMoOnFailure}
-                  className={`inline-flex min-h-[36px] sm:min-h-[32px] items-center justify-center gap-1.5 rounded-[3px] border px-2 py-1 text-[11.5px] font-semibold whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1f5b8c] ${
-                    slowMoOnFailure
-                      ? 'bg-[#d94826] border-[#b1381b] text-white shadow-xs'
-                      : 'bg-[#e8edf2] border-[#ccd5de] text-[#2c3a47] hover:bg-[#dde4eb]'
-                  }`}
-                >
-                  <Gauge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>Cámara lenta</span>
                 </button>
 
                 <button
